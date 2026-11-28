@@ -21,10 +21,74 @@ PY
 cat > $OUT/freelib.c <<'EOF'
 #include <stddef.h>
 #include <stdint.h>
-void *memset(void *d, int c, size_t n){ unsigned char *p=d; while(n--) *p++=(unsigned char)c; return d; }
-void *memcpy(void *d, const void *s, size_t n){ unsigned char *dp=d; const unsigned char *sp=s; while(n--) *dp++=*sp++; return d; }
-void *memmove(void *d, const void *s, size_t n){ unsigned char *dp=d; const unsigned char *sp=s;
-    if (dp<sp){ while(n--) *dp++=*sp++; } else { dp+=n; sp+=n; while(n--) *--dp=*--sp; } return d; }
+/* Bench-local libc.  Word at a time, because the codec moves 2 kB FFT buffers
+ * around per transform and a byte loop costs four times as many instructions -
+ * on a core with no cache the difference is not subtle (memset plus memcpy were
+ * 9.3 % of a decode frame when both were byte loops).
+ *
+ * This is a stand-in for the target C library, so treat its cost as libc's, not
+ * the codec's: if the HR_C7000 SDK ships byte-loop versions, the real codec is
+ * slower than this bench says, and if it ships assembler versions it is no
+ * faster than this.  Alignment is handled explicitly; CK803S has no unaligned
+ * access. */
+void *memset(void *d, int c, size_t n)
+{
+    unsigned char *p = d;
+    while (n && ((uintptr_t)p & 3u)) { *p++ = (unsigned char)c; n--; }
+    if (n >= 4) {
+        uint32_t w = (uint32_t)(unsigned char)c * 0x01010101u;
+        uint32_t *q = (uint32_t *)p;
+        while (n >= 4) { *q++ = w; n -= 4; }
+        p = (unsigned char *)q;
+    }
+    while (n--) *p++ = (unsigned char)c;
+    return d;
+}
+
+void *memcpy(void *d, const void *s, size_t n)
+{
+    unsigned char *dp = d;
+    const unsigned char *sp = s;
+    if ((((uintptr_t)dp ^ (uintptr_t)sp) & 3u) == 0) {
+        while (((uintptr_t)dp & 3u) && n) { *dp++ = *sp++; n--; }
+        if (n >= 4) {
+            uint32_t *q = (uint32_t *)dp;
+            const uint32_t *r = (const uint32_t *)sp;
+            while (n >= 4) { *q++ = *r++; n -= 4; }
+            dp = (unsigned char *)q; sp = (const unsigned char *)r;
+        }
+    }
+    while (n--) *dp++ = *sp++;
+    return d;
+}
+
+void *memmove(void *d, const void *s, size_t n)
+{
+    unsigned char *dp = d;
+    const unsigned char *sp = s;
+    /* only safe in words when the regions are far enough apart that a 4-byte
+     * step cannot land inside the other side */
+    if ((((uintptr_t)dp ^ (uintptr_t)sp) & 3u) == 0 && n >= 8 &&
+        (dp < sp ? (sp - dp) >= 4 : (dp - sp) >= 4)) {
+        if (dp < sp) {
+            while (((uintptr_t)dp & 3u) && n) { *dp++ = *sp++; n--; }
+            uint32_t *q = (uint32_t *)dp; const uint32_t *r = (const uint32_t *)sp;
+            while (n >= 4) { *q++ = *r++; n -= 4; }
+            dp = (unsigned char *)q; sp = (const unsigned char *)r;
+        } else {
+            dp += n; sp += n;
+            while (((uintptr_t)dp & 3u) && n) { *--dp = *--sp; n--; }
+            uint32_t *q = (uint32_t *)dp; const uint32_t *r = (const uint32_t *)sp;
+            while (n >= 4) { n -= 4; q--; r--; *q = *r; }
+            dp = (unsigned char *)q; sp = (const unsigned char *)r;
+            while (n--) *--dp = *--sp;
+            return d;
+        }
+    }
+    if (dp < sp) { while (n--) *dp++ = *sp++; }
+    else { dp += n; sp += n; while (n--) *--dp = *--sp; }
+    return d;
+}
 int memcmp(const void *a, const void *b, size_t n){ const unsigned char *x=a,*y=b;
     for(size_t i=0;i<n;i++){ if(x[i]!=y[i]) return (int)x[i]-(int)y[i]; } return 0; }
 EOF

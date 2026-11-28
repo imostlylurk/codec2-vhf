@@ -307,3 +307,56 @@ then re-apply the `fx_mul.h` work), switch the four product sites back to
 `fx_tw_unity` that is quoted in its own comment.  Suggested commit split: one
 commit for the bit-exact `fx_mul.h` + unity-peel work, a second for the Q15
 tables, so the precision decision stays reversible on its own.
+
+## Killing the rest of the 64-bit multiplies (lpc.c, analysis.c)
+
+Canonical 600-frame numbers after `lpc` (b34e3a4) and `analysis` (088b51b), and
+after the bench-local libc went word at a time - which is a libc effect, not a
+codec effect, so it is listed separately:
+
+| task | pristine HEAD | codec work | + word libc | total | worst frame | ms @168 | ms @192 | worst CPI |
+|---|---|---|---|---|---|---|---|---|
+| enc3200 | 2,156,422 | 1,088,569 | 1,011,314 | -53.1 % | 1,145,078 | 6.82 | 5.96 | 2.93 |
+| dec3200 | 2,444,782 | 1,108,680 | 1,011,109 | -58.6 % | 1,138,656 | 6.78 | 5.93 | 2.95 |
+| enc1600 | 4,309,479 | 2,173,774 | 2,020,516 | -53.1 % | 2,279,949 | 13.57 | 11.87 | 2.95 |
+| dec1600 | 4,890,375 | 2,218,066 | 2,022,463 | -58.6 % | 2,212,374 | 13.17 | 11.52 | 3.04 |
+| enc1300 | 3,940,940 | 1,893,484 | 1,740,818 | -55.8 % | 2,005,805 | 11.94 | 10.45 | 3.35 |
+| dec1300 | 4,913,236 | 2,240,337 | 2,047,715 | -58.3 % | 2,270,254 | 13.51 | 11.82 | 2.96 |
+
+Whole bench run 2,099,708,906 -> 914,620,819 instructions.  Guest hashes and the
+Q15 set are unchanged, host bitstreams and decoded audio are byte-identical at
+all three rates, `ctest` passes.  Text 76,632 -> 79,252 bytes.
+
+Encode is now effectively free of 64-bit multiplies: `__muldi3` calls per frame
+12,212 -> 6,295 (lpc) -> 105 (analysis), call sites 95 -> 58, and what is left
+sits in cold paths.
+
+### The measurement that mattered was the per-function one
+
+Replacing `__muldi3` with the half-split in lpc.c removed 140,012 instructions
+per frame of libgcc and returned 3.1 %.  `symprof` showed why: at `-Os` GCC kept
+`fx_mulhi` out of line, so the bsr/rts and register save-restore reappeared as
++118,495 in `fx_mulhi` and +33,646 in `fx_mpy_shr64`.  `always_inline` on the
+primitives turned -3.1 % into -15.2 % encode / -17.7 % decode for 2.4 kB of text.
+Counting call sites, or even counting libgcc instructions, would have said the
+change worked; only attributing every executed instruction to a function exposed
+the swap.  `tools/symprof_diff.py` now does that comparison in one command, and
+it needs the objdump of the ELF that produced each profile.
+
+Range arguments, kept because "it obviously fits" was wrong twice: the lattice
+state always fits int32 (0 fallbacks over hts1a and LibriVox), the
+`Em * gain_q22` product usually does not (8,340 fallbacks, because e_before sums
+1/A2 over 256 bins with a 1e-6 floor).  Both sites are guarded and fall back to
+the wide multiply; `-DC2VHF_LPC_STATS` counts them.
+
+### Bench libc
+
+`memset`/`memcpy`/`memmove` in the bare-metal build were byte loops and cost
+9.3 % of a decode frame; word versions with explicit alignment fixups cut that to
+about 1.5 % (-7 to -9 % per frame).  Validated against `string.h` over 1,000,000
+randomised cases covering sizes 0..199, alignments 0..7 and both memmove overlap
+directions (`csky/freelib_test.c`; extract the generated source first, the header
+of that file has the sed command).  Do not read this as a codec win: it says what
+the bench's C library costs.  If the HR_C7000 SDK ships assembler memset/memcpy,
+the real codec is no slower than this; if it ships byte loops, it is slower than
+this table by roughly that amount.
