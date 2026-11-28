@@ -392,12 +392,12 @@ __attribute__((destructor)) static void lpc_stats_dump(void)
  * of a stable filter stays inside int32, which is what makes the fast path
  * exact - but that is only true if it is checked rather than assumed, so an
  * out-of-range state falls back to the libgcc multiply. */
-static inline int64_t fx_mpy_shr_wide(int32_t a, int64_t b, unsigned s)
+static inline int64_t fx_mpy_shr_lat(int32_t a, int64_t b, unsigned s)
 {
-    if (b >= INT32_MIN && b <= INT32_MAX)
-        return fx_mpy_shr64(a, (int32_t)b, s);
-    lpc_stats_record(0);
-    return ((int64_t)a * b) >> s;
+    int64_t r = fx_mpy_shr_wide(b, a, s);
+    if (b < INT32_MIN || b > INT32_MAX)
+        lpc_stats_record(0);
+    return r;
 }
 
 void lsp_to_lpc(
@@ -436,8 +436,8 @@ void lsp_to_lpc(
             n2 = n1 + 1;
             n3 = n2 + 1;
             n4 = n3 + 1;
-            xout1 = xin1 - fx_mpy_shr_wide(freq[2 * i], *n1, 30) + *n2;
-            xout2 = xin2 - fx_mpy_shr_wide(freq[2 * i + 1], *n3, 30) + *n4;
+            xout1 = xin1 - fx_mpy_shr_lat(freq[2 * i], *n1, 30) + *n2;
+            xout2 = xin2 - fx_mpy_shr_lat(freq[2 * i + 1], *n3, 30) + *n4;
             *n2 = *n1;
             *n4 = *n3;
             *n1 = xin1;

@@ -2,6 +2,7 @@
 #include "analysis.h"
 #include "nlp.h"
 #include "lpc.h"
+#include "fx_mul.h"
 
 
 /*
@@ -87,7 +88,7 @@ static void hs_pitch_refinement(model_t *restrict model, const complex_t *restri
 		Wo = (int32_t)(((int64_t)TWO_PI_Q24 << 8) / p);
 
 		/* harmonic centre bin: Wo * 512 / (2*pi), Q20 */
-		int32_t bFloat = (int32_t)(((int64_t)Wo * FFT_BINS_PER_RAD_Q24) >> 28);
+		int32_t bFloat = fx_mpy_shr(Wo, FFT_BINS_PER_RAD_Q24, 28);
 		int32_t currentB = bFloat;
 
 		// we test the same number of harmonics per candidate
@@ -96,7 +97,7 @@ static void hs_pitch_refinement(model_t *restrict model, const complex_t *restri
 			int b = (currentB + (1 << 19)) >> 20;
 
 			// reading past Nyquist adds some noise that helps
-			E += (int64_t)Sw[b].r * Sw[b].r + (int64_t)Sw[b].i * Sw[b].i;
+			E += fx_sqrsum64(Sw[b].r, Sw[b].i);
 			currentB += bFloat;
 		}
 
@@ -144,15 +145,16 @@ static void two_stage_pitch_refinement(model_t *restrict model, const complex_t 
 
 static void estimate_amplitudes(model_t *model, const complex_t *Sw, int32_t *A16)
 {
+	const int32_t wo_bin_q20 = fx_mpy_shr(model->Wo, FFT_BINS_PER_RAD_Q24, 28);
+
 	for (int mm = 1; mm <= model->L; mm++)
 	{
 		/* Estimate amplitude of harmonic */
 		int64_t den = 0; /* denominator of amplitude expression */
 
-		/* bounds of current harmonic */
-		int32_t wo_bin_q20 = (int32_t)(((int64_t)model->Wo * FFT_BINS_PER_RAD_Q24) >> 28);
-		int am = (int)((((int64_t)mm * wo_bin_q20) - (wo_bin_q20 >> 1)) + (1 << 19)) >> 20;
-		int bm = (int)((((int64_t)mm * wo_bin_q20) + (wo_bin_q20 >> 1)) + (1 << 19)) >> 20;
+		/* bounds of current harmonic; wo_bin does not depend on mm */
+		int32_t am = (int)fx_mpy_rnd_shr(mm, wo_bin_q20, (1 << 19) - (wo_bin_q20 >> 1), 20);
+		int32_t bm = (int)fx_mpy_rnd_shr(mm, wo_bin_q20, (1 << 19) + (wo_bin_q20 >> 1), 20);
 
 		// clamp
 		if (am < 0)
@@ -162,7 +164,7 @@ static void estimate_amplitudes(model_t *model, const complex_t *Sw, int32_t *A1
 
 		for (int i = am; i < bm; i++)
 		{
-			den += (int64_t)Sw[i].r * Sw[i].r + (int64_t)Sw[i].i * Sw[i].i;
+			den += fx_sqrsum64(Sw[i].r, Sw[i].i);
 		}
 
 		/* sqrt of a Q32 sum is Q16 */
@@ -173,7 +175,7 @@ static void estimate_amplitudes(model_t *model, const complex_t *Sw, int32_t *A1
 static void est_voicing_mbe(model_t *restrict model, const complex_t *restrict Sw, const int32_t *restrict W, const int32_t *A16)
 {
 	const int32_t Wo = model->Wo;
-	const int32_t wo_bin_q20 = (int32_t)(((int64_t)Wo * FFT_BINS_PER_RAD_Q24) >> 28);
+	const int32_t wo_bin_q20 = fx_mpy_shr(Wo, FFT_BINS_PER_RAD_Q24, 28);
 
 	/*
 	   Determine the ratio of low frequency to high frequency energy,
@@ -191,7 +193,7 @@ static void est_voicing_mbe(model_t *restrict model, const complex_t *restrict S
 	int64_t sig = 0, elow = 0, ehigh = 0;
 	for (int l = 1; l <= l_4000hz; l++)
 	{
-		int64_t t = (int64_t)(A16[l] >> 12) * (A16[l] >> 12);
+		int64_t t = fx_mul64(A16[l] >> 12, A16[l] >> 12);
 
 		if (l <= l_2000hz)
 		{
@@ -208,14 +210,19 @@ static void est_voicing_mbe(model_t *restrict model, const complex_t *restrict S
 	/* Just test across the harmonics in the first 1000 Hz */
 	for (int l = 1; l <= l_1000hz; l++)
 	{
-		int64_t Amr = 0, Ami = 0;
-		int64_t den = 0; /* denominator of Am expression */
+		/* Amr, Ami and den are sums of products: a pair accumulator keeps them
+	   full width at two multiplies a term instead of a libgcc call. */
+	fx_acc amr_acc, ami_acc, den_acc;
+	fx_acc_zero(&amr_acc);
+	fx_acc_zero(&ami_acc);
+	fx_acc_zero(&den_acc);
+	int64_t Amr, Ami, den;
 
-		int32_t lo = (int32_t)((((int64_t)l * wo_bin_q20) - (wo_bin_q20 >> 1) + (1 << 20) - 1) >> 20); /* ceil */
-		int32_t hi = (int32_t)((((int64_t)l * wo_bin_q20) + (wo_bin_q20 >> 1) + (1 << 20) - 1) >> 20); /* ceil */
+		int32_t lo = (int32_t)fx_mpy_rnd_shr(l, wo_bin_q20, (1 << 20) - 1 - (wo_bin_q20 >> 1), 20); /* ceil */
+		int32_t hi = (int32_t)fx_mpy_rnd_shr(l, wo_bin_q20, (1 << 20) - 1 + (wo_bin_q20 >> 1), 20); /* ceil */
 
 		/* Estimate amplitude of harmonic assuming harmonic is totally voiced */
-		int32_t lbin = (int32_t)(((int64_t)l * wo_bin_q20 + (1 << 19)) >> 20);
+		int32_t lbin = (int32_t)fx_mpy_rnd_shr(l, wo_bin_q20, 1 << 19, 20);
 		int offset = FFT_ENC / 2 - lbin; /* centers Hw[] about current harmonic */
 
 		if (offset < -lo)
@@ -234,10 +241,14 @@ static void est_voicing_mbe(model_t *restrict model, const complex_t *restrict S
 		{
 			int32_t wv = Wp[mm];
 
-			Amr += (int64_t)Sw[mm].r * wv;
-			Ami += (int64_t)Sw[mm].i * wv;
-			den += (int64_t)wv * wv;
+			fx_acc_addmul(&amr_acc, Sw[mm].r, wv);
+			fx_acc_addmul(&ami_acc, Sw[mm].i, wv);
+			fx_acc_addmul(&den_acc, wv, wv);
 		}
+
+		Amr = ((int64_t)amr_acc.hi << 32) | amr_acc.lo;
+		Ami = ((int64_t)ami_acc.hi << 32) | ami_acc.lo;
+		den = ((int64_t)den_acc.hi << 32) | den_acc.lo;
 
 		if (den == 0)
 			continue;
@@ -250,9 +261,11 @@ static void est_voicing_mbe(model_t *restrict model, const complex_t *restrict S
 		   downscaled to the same Q4 domain as sig (with rounding) */
 		for (int mm = lo; mm < hi; mm++)
 		{
-			int64_t dr = ((Sw[mm].r - (Amr * Wp[mm] >> 16)) + 2048) >> 12;
-			int64_t di = ((Sw[mm].i - (Ami * Wp[mm] >> 16)) + 2048) >> 12;
-			error += dr * dr + di * di;
+			/* |dr| stays near Q16 amplitude scale (<= 2^20), so fx_sqrsum64
+			   takes the cast without losing a bit. */
+			int32_t dr = (int32_t)(((Sw[mm].r - fx_mpy_shr_wide(Amr, Wp[mm], 16)) + 2048) >> 12);
+			int32_t di = (int32_t)(((Sw[mm].i - fx_mpy_shr_wide(Ami, Wp[mm], 16)) + 2048) >> 12);
+			error += fx_sqrsum64(dr, di);
 		}
 	}
 
@@ -287,8 +300,7 @@ static void est_voicing_mbe(model_t *restrict model, const complex_t *restrict S
 /* Sn * w with w in Q28, rounded to nearest, result Q16 */
 static inline int32_t windowed_sample(int16_t Sn, int32_t w)
 {
-	int64_t p = (int64_t)Sn * w;
-	return (int32_t)((p + (p < 0 ? -2048 : 2048)) >> 12);
+	return fx_mpy_rnd_shr(Sn, w, (Sn ^ w) < 0 ? -2048 : 2048, 12);
 }
 
 static void dft_speech(complex_t *Sw, const int16_t *Sn, const int32_t *w)

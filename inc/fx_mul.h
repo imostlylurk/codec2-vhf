@@ -152,6 +152,17 @@ FX_INLINE int64_t fx_mpy_shr64(int32_t a, int32_t b, unsigned s)
     return ((int64_t)rhi << 32) | (uint32_t)rlo;
 }
 
+/* ((int64_t)a * b) >> s where one factor is already wider than 32 bits.  The
+ * fast path needs that factor to actually fit, which is a property of the
+ * caller's scaling rather than of this helper, so it is checked and the rare
+ * wide case falls back to libgcc. */
+FX_INLINE int64_t fx_mpy_shr_wide(int64_t a, int32_t b, unsigned s)
+{
+    if (a >= INT32_MIN && a <= INT32_MAX)
+        return fx_mpy_shr64((int32_t)a, b, s);
+    return (a * b) >> s;
+}
+
 /* x*x + y*y as a full int64, four multiplies.  This is the |FFT bin|^2 of the
  * synthesis envelope, computed once per bin per sub-frame. */
 FX_INLINE int64_t fx_sqrsum64(int32_t x, int32_t y)
