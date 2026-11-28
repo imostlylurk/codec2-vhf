@@ -1,0 +1,6 @@
+.text
+.global _start
+_start:
+	lrw	r14, 0x00F00000
+	bsr	p3_main
+1:	br 1b

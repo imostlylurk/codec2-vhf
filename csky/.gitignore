@@ -1,0 +1,4 @@
+out/
+out-host/
+tiny/*.o
+tiny/*.elf
