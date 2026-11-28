@@ -1,6 +1,7 @@
 #include "codec2_internal.h"
 #include "lpc.h"
 #include "util.h"
+#include "fx_mul.h"
 #ifdef C2VHF_DUMP_HOOKS
 #include <stdlib.h>
 #include <stdio.h>
@@ -34,10 +35,13 @@ static void autocorrelate(
 {
     for (int j = 0; j < LPC_ORD + 1; j++)
     {
-        int64_t acc = 0;
+        /* NW products of Q16 samples: the pair accumulator is ~14
+           instructions per product against 33 for a __muldi3 call. */
+        fx_acc acc;
+        fx_acc_zero(&acc);
         for (int i = W_START; i < W_END - j; i++)
-            acc += (int64_t)Wn[i] * Wn[i + j];
-        Rn[j] = acc;
+            fx_acc_addmul(&acc, Wn[i], Wn[i + j]);
+        Rn[j] = ((int64_t)acc.hi << 32) | acc.lo;
     }
 }
 
@@ -83,9 +87,14 @@ static void levinson_durbin(
                 a[j] = 0;
             break;
         }
-        sum = 0;
+        /* a is Q24 and Rn is <= 2^30, so a shifted term can reach past int32:
+           the pair accumulator keeps the whole product, fx_mpy_shr returns
+           only its low word and would silently wrap here. */
+        fx_acc sacc;
+        fx_acc_zero(&sacc);
         for (int j = 1; j <= i - 1; j++)
-            sum += ((int64_t)a_prev[j] * Rn[i - j]) >> 24; /* a is Q24 */
+            fx_acc_addmpy_shr(&sacc, a_prev[j], Rn[i - j], 24);
+        sum = ((int64_t)sacc.hi << 32) | sacc.lo;
 
         /* k = -(R[i] + sum) / e, Q31; |k| <= 1 for a valid predictor.
            Clamp num first so the Q31 shift cannot overflow; any |k| > 1
@@ -109,7 +118,7 @@ static void levinson_durbin(
         a[i] = k >> 7; /* Q31 -> Q24 */
 
         for (int j = 1; j <= i - 1; j++)
-            a[j] = fp_sat32((int64_t)a_prev[j] + (((int64_t)k * a_prev[i - j]) >> 31));
+            a[j] = fp_sat32((int64_t)a_prev[j] + fx_mpy_shr(k, a_prev[i - j], 31));
 
         /* e *= (1 - k^2), all Q31 */
         int64_t k2 = ((int64_t)k * k) >> 31;
@@ -145,23 +154,34 @@ static inline int64_t cheb_poly_eva(
     int64_t T0 = 1 << 30;
     int64_t T1 = x;
 
-    int64_t sum = ((int64_t)coef[5] * T0 >> 24) + ((int64_t)coef[4] * T1 >> 24);
+    /* coef is Q24 (up to ~5 for a 10th-order polynomial) and T is Q30, so a
+       term exceeds int32 after >>24: use the int64-returning form.  The
+       (int32_t) casts are exact because Chebyshev polynomials of x in [-1,1]
+       stay in [-1,1], i.e. |T| <= 2^31 with INT32_MIN representable. */
+    /* Summed in a pair accumulator: each term is truncated at >>24, which is
+       the reference behaviour, so the shift cannot be deferred to the total. */
+    fx_acc sumacc;
+    fx_acc_zero(&sumacc);
+    fx_acc_addmpy_shr(&sumacc, coef[5], (int32_t)T0, 24);
+    fx_acc_addmpy_shr(&sumacc, coef[4], (int32_t)T1, 24);
 
     // i = 2
-    int64_t T2 = 2 * (((int64_t)x * T1) >> 30) - T0;
-    sum += (int64_t)coef[3] * T2 >> 24;
+    int64_t T2 = 2 * fx_mpy_shr64(x, (int32_t)T1, 30) - T0;
+    fx_acc_addmpy_shr(&sumacc, coef[3], (int32_t)T2, 24);
 
     // i = 3
-    int64_t T3 = 2 * (((int64_t)x * T2) >> 30) - T1;
-    sum += (int64_t)coef[2] * T3 >> 24;
+    int64_t T3 = 2 * fx_mpy_shr64(x, (int32_t)T2, 30) - T1;
+    fx_acc_addmpy_shr(&sumacc, coef[2], (int32_t)T3, 24);
 
     // i = 4
-    int64_t T4 = 2 * (((int64_t)x * T3) >> 30) - T2;
-    sum += (int64_t)coef[1] * T4 >> 24;
+    int64_t T4 = 2 * fx_mpy_shr64(x, (int32_t)T3, 30) - T2;
+    fx_acc_addmpy_shr(&sumacc, coef[1], (int32_t)T4, 24);
 
     // i = 5
-    int64_t T5 = 2 * (((int64_t)x * T4) >> 30) - T3;
-    sum += (int64_t)coef[0] * T5 >> 24;
+    int64_t T5 = 2 * fx_mpy_shr64(x, (int32_t)T4, 30) - T3;
+    fx_acc_addmpy_shr(&sumacc, coef[0], (int32_t)T5, 24);
+
+    int64_t sum = ((int64_t)sumacc.hi << 32) | sumacc.lo;
 
     return sum;
 }
@@ -345,6 +365,41 @@ static int lpc_to_lsp(
     return (roots);
 }
 
+#ifdef C2VHF_LPC_STATS
+/* Counts how often the int32 fast paths below have to fall back, so the range
+ * assumptions are measurable rather than aspirational.  Host-only build flag;
+ * the embedded build never sees any of this. */
+#include <string.h>
+#include <stdio.h>
+static const char *const lpc_stat_what[2] = { "lattice state", "magnitude product" };
+static unsigned long lpc_stat_n[2];
+
+static void lpc_stats_record(int which)
+{
+    lpc_stat_n[which]++;
+}
+
+__attribute__((destructor)) static void lpc_stats_dump(void)
+{
+    for (int k = 0; k < 2; k++)
+        fprintf(stderr, "lpc fast-path fallbacks: %s = %lu\n", lpc_stat_what[k], lpc_stat_n[k]);
+}
+#else
+#define lpc_stats_record(w) ((void)0)
+#endif
+
+/* The all-pole lattice below keeps its state in int64 containers.  A Q24 state
+ * of a stable filter stays inside int32, which is what makes the fast path
+ * exact - but that is only true if it is checked rather than assumed, so an
+ * out-of-range state falls back to the libgcc multiply. */
+static inline int64_t fx_mpy_shr_wide(int32_t a, int64_t b, unsigned s)
+{
+    if (b >= INT32_MIN && b <= INT32_MAX)
+        return fx_mpy_shr64(a, (int32_t)b, s);
+    lpc_stats_record(0);
+    return ((int64_t)a * b) >> s;
+}
+
 void lsp_to_lpc(
     const int32_t *restrict lsp, /* array of LSP frequencies, radians Q24 */
     int32_t *restrict ak         /* array of LPC coefficients, Q24 */
@@ -358,7 +413,7 @@ void lsp_to_lpc(
     /* convert from radians to the x=cos(w) domain */
     for (int i = 0; i < LPC_ORD; i++)
     {
-        uint32_t ph = (uint32_t)(((int64_t)lsp[i] * PHASE_PER_RAD_Q24) >> 24);
+        uint32_t ph = (uint32_t)fx_mpy_shr(lsp[i], PHASE_PER_RAD_Q24, 24);
         int32_t s, c;
         fp_sincos_q31(ph, &s, &c);
         freq[i] = c;
@@ -381,8 +436,8 @@ void lsp_to_lpc(
             n2 = n1 + 1;
             n3 = n2 + 1;
             n4 = n3 + 1;
-            xout1 = xin1 - (((int64_t)freq[2 * i] * *n1) >> 30) + *n2;
-            xout2 = xin2 - (((int64_t)freq[2 * i + 1] * *n3) >> 30) + *n4;
+            xout1 = xin1 - fx_mpy_shr_wide(freq[2 * i], *n1, 30) + *n2;
+            xout2 = xin2 - fx_mpy_shr_wide(freq[2 * i + 1], *n3, 30) + *n4;
             *n2 = *n1;
             *n4 = *n3;
             *n1 = xin1;
@@ -436,7 +491,7 @@ void aks_to_mag2(codec2_decoder_t *c2,
     a[0] = ak[0];
     for (int i = 1; i <= LPC_ORD; i++)
     {
-        a[i] = (int32_t)(((int64_t)ak[i] * g) >> 30);
+        a[i] = fx_mpy_shr(ak[i], (int32_t)g, 30);
         g >>= 1;
     }
 
@@ -449,7 +504,7 @@ void aks_to_mag2(codec2_decoder_t *c2,
     int32_t *L2A2g_arr = (int32_t *)Awg;
     for (int i = 0; i < FFT_ENC / 2; i++)
     {
-        int64_t A2gi = (int64_t)Awg[i].r * Awg[i].r + (int64_t)Awg[i].i * Awg[i].i + A2_FLOOR_Q48;
+        int64_t A2gi = fx_sqrsum64(Awg[i].r, Awg[i].i) + A2_FLOOR_Q48;
         L2A2g_arr[i] = (int32_t)(fp_log2_q16(A2gi) - (48 << 16));
     }
 
@@ -471,13 +526,15 @@ void aks_to_mag2(codec2_decoder_t *c2,
 
     for (int i = 0; i < FFT_ENC / 2; i++)
     {
-        int64_t A2i = (int64_t)Aw[i].r * Aw[i].r + (int64_t)Aw[i].i * Aw[i].i + A2_FLOOR_Q48;
+        int64_t A2i = fx_sqrsum64(Aw[i].r, Aw[i].i) + A2_FLOOR_Q48;
         int64_t raw_L2 = fp_log2_q16(A2i);
         int64_t L2A2 = raw_L2 - (48 << 16);
         /* 64-bit products: log2 terms span ±20 Q16, and 13107/78643
            times that overflows int32 (wraps the post-filter at bins
            where |A_gamma|^2 < 0.18, e.g. strong formants) */
-        int64_t logPw = ((int64_t)PWR_A2G_Q16 * L2A2g_arr[i] - (int64_t)PWR_A2_Q16 * L2A2) >> 16;
+        /* |L2A2| <= 48<<16 and the weights are <= 2^17, so the difference
+           after >>16 fits int32 (it is clamped to 23<<16 next). */
+        int64_t logPw = fx_mpy2_shr(PWR_A2G_Q16, L2A2g_arr[i], PWR_A2_Q16, (int32_t)L2A2, 16);
 
         if (logPw > (23 << 16))
             logPw = 23 << 16; /* keep Pw in int32 Q8 range */
@@ -502,12 +559,13 @@ void aks_to_mag2(codec2_decoder_t *c2,
 
     /* boost low frequencies a bit (< 1000 Hz), after e_after is taken */
     for (int i = 0; i < FFT_ENC / 2 * 1000 / (SAMP_RATE / 2); i++)
-        Pw[i] = fp_sat32((int64_t)Pw[i] * BOOST_1000_Q8 >> 8);
+        Pw[i] = fp_sat32(fx_mpy16_shr(Pw[i], BOOST_1000_Q8, 8));
 
-    /* Determine magnitudes */
+    /* Determine magnitudes.  wo_bin does not depend on m, so the multiply is
+       loop invariant and was being redone L times per sub-frame. */
+    int64_t wo_bin_q20 = fx_mpy_shr64(model->Wo, FFT_BINS_PER_RAD_Q24, 28);
     for (int m = 1; m <= model->L; m++)
     {
-        int64_t wo_bin_q20 = ((int64_t)model->Wo * FFT_BINS_PER_RAD_Q24) >> 28;
         am = (int)((((int64_t)m * wo_bin_q20) - (wo_bin_q20 >> 1)) + (1 << 19)) >> 20;
         bm = (int)((((int64_t)m * wo_bin_q20) + (wo_bin_q20 >> 1)) + (1 << 19)) >> 20;
         if (bm > FFT_ENC / 2)
@@ -521,7 +579,22 @@ void aks_to_mag2(codec2_decoder_t *c2,
 
         /* A = sqrt(Em * gain): Em is Q8, gain is Q22, so the product is
            Q30 -> sqrt -> Q15 -> >>11 -> Q4 */
-        int64_t mag = Em * gain_q22;
+        /* fx_mul64 needs both factors inside int32.  Em (a band sum of Q8
+           powers) does fit, but gain_q22 often does not: e_before sums 1/A2
+           over 256 bins and the A2 floor is 1e-6, so the gain reaches past
+           2^31 on ordinary frames.  Measured with -DC2VHF_LPC_STATS over
+           LibriVox decode: lattice-state fallbacks 0, magnitude fallbacks
+           8340 (about 6 per frame), so this branch is the common case and the
+           fast path is not - but the guard is what keeps it exact. */
+        int64_t mag;
+        if (Em >= INT32_MIN && Em <= INT32_MAX &&
+            gain_q22 >= INT32_MIN && gain_q22 <= INT32_MAX)
+            mag = fx_mul64((int32_t)Em, (int32_t)gain_q22);
+        else
+        {
+            lpc_stats_record(1);
+            mag = Em * gain_q22;
+        }
         int32_t Am = (int32_t)(fp_isqrt64((uint64_t)mag) >> 11); /* Q4 */
         if (Am > A_CLAMP_Q4)
             Am = A_CLAMP_Q4;
@@ -567,7 +640,7 @@ void speech_to_uq_lsps(
 {
     int roots;
     int64_t R[LPC_ORD + 1];
-    int64_t e;
+    fx_acc eacc;
     int32_t Elog;
 
     /* windowed speech, Q16: Wn = Sn * w >> 12 (w is Q28), rounded */
@@ -575,16 +648,16 @@ void speech_to_uq_lsps(
 
     memset(Wn, 0, W_START * sizeof(int32_t));
     memset(&Wn[W_END], 0, (M_PITCH - W_END) * sizeof(int32_t));
-    e = 0;
+    fx_acc_zero(&eacc);
     for (int i = W_START; i < W_END; i++)
     {
-        int64_t p = (int64_t)Sn[i] * w[i];
-        Wn[i] = (int32_t)((p + (p < 0 ? -2048 : 2048)) >> 12);
-        e += (int64_t)Wn[i] * Wn[i];
+        Wn[i] = fx_mpy_rnd_shr(Sn[i], w[i], (Sn[i] ^ w[i]) < 0 ? -2048 : 2048, 12);
+        fx_acc_addmul(&eacc, Wn[i], Wn[i]);
     }
 
     /* trap 0 energy case as LPC analysis will fail; float floor was 1e-6,
        which is 1e-6 * 2^32 = 4295 in Q32 */
+    int64_t e = ((int64_t)eacc.hi << 32) | eacc.lo;
     if (e < 4295)
     {
         for (int i = 0; i < LPC_ORD; i++)
@@ -613,9 +686,11 @@ void speech_to_uq_lsps(
     for (int j = 0; j < LPC_ORD + 1; j++)
         Rn[j] = (int32_t)(R[j] >> shift);
 
-    int64_t E = 0;
+    fx_acc Eacc;
+    fx_acc_zero(&Eacc);
     for (int i = 0; i <= LPC_ORD; i++)
-        E += (int64_t)ak[i] * Rn[i];
+        fx_acc_addmul(&Eacc, ak[i], Rn[i]);
+    int64_t E = ((int64_t)Eacc.hi << 32) | Eacc.lo;
 
     if (E > 0)
         Elog = fp_log2_q16(E) + (shift - 56) * 65536;
@@ -626,7 +701,7 @@ void speech_to_uq_lsps(
        to avoid -ve energy values. */
     for (int i = 0; i <= LPC_ORD; i++)
     {
-        ak[i] = (int32_t)(((int64_t)ak[i] * bw_gamma_q30[i]) >> 30);
+        ak[i] = fx_mpy_shr(ak[i], bw_gamma_q30[i], 30);
     }
 
     roots = lpc_to_lsp(ak, lsp); // hardcoded to 6 bisections

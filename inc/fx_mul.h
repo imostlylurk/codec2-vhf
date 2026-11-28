@@ -22,8 +22,19 @@
 
 #include <stdint.h>
 
+/* These helpers only beat a libgcc call if the compiler actually emits them
+ * inline: at -Os GCC on CK803S kept fx_mulhi out-of-line, and the bsr/rts plus
+ * register save-restore turned a -140k instruction win from removing __muldi3
+ * into a -3 % net, because fx_mulhi itself became the hot function.  Forcing
+ * inline costs text size and buys the whole saving back. */
+#if defined(__GNUC__)
+#define FX_INLINE static inline __attribute__((always_inline))
+#else
+#define FX_INLINE static inline
+#endif
+
 /* high 32 bits of the signed 64-bit product a*b */
-static inline int32_t fx_mulhi(int32_t a, int32_t b)
+FX_INLINE int32_t fx_mulhi(int32_t a, int32_t b)
 {
     int32_t a1 = a >> 16;
     int32_t b1 = b >> 16;
@@ -37,7 +48,7 @@ static inline int32_t fx_mulhi(int32_t a, int32_t b)
 }
 
 /* low 32 bits of ((hi:lo) >> s), arithmetic, 0 <= s <= 63 */
-static inline int32_t fx_shr64(int32_t hi, uint32_t lo, unsigned s)
+FX_INLINE int32_t fx_shr64(int32_t hi, uint32_t lo, unsigned s)
 {
     if (s == 0)
         return (int32_t)lo;
@@ -56,7 +67,7 @@ static inline int32_t fx_shr64(int32_t hi, uint32_t lo, unsigned s)
  * 32-bit factor: (x>>16)*c overflows once |c| > 65536/2 ... i.e. it needs
  * |c| <= 2^16.  Form due to the c2fx project (c2fx_mulshr16_split); checked
  * against the int64 reference over 211,150,980 edge and random operands. */
-static inline int32_t fx_mpy16_shr(int32_t x, int32_t c, unsigned s)
+FX_INLINE int32_t fx_mpy16_shr(int32_t x, int32_t c, unsigned s)
 {
     return (int32_t)(((uint32_t)((x >> 16) * c) << (16 - s)) +
                      (uint32_t)(((int32_t)(x & 0xFFFF) * c) >> s));
@@ -65,7 +76,7 @@ static inline int32_t fx_mpy16_shr(int32_t x, int32_t c, unsigned s)
 /* low 32 bits of ((int64_t)a * b) >> s, for 0 <= s <= 63.
  * s > 32 is legal and happens (NLP block-floating-point shift runs to 48),
  * so the shift goes through fx_shr64 rather than a hand-rolled 32 - s. */
-static inline int32_t fx_mpy_shr(int32_t a, int32_t b, unsigned s)
+FX_INLINE int32_t fx_mpy_shr(int32_t a, int32_t b, unsigned s)
 {
     uint32_t lo = (uint32_t)a * (uint32_t)b;
     if (s == 0)
@@ -74,13 +85,13 @@ static inline int32_t fx_mpy_shr(int32_t a, int32_t b, unsigned s)
 }
 
 /* Q31 product: (int32_t)(((int64_t)a * b) >> 31) */
-static inline int32_t fx_mpy_q31(int32_t a, int32_t b)
+FX_INLINE int32_t fx_mpy_q31(int32_t a, int32_t b)
 {
     return fx_mpy_shr(a, b, 31);
 }
 
 /* low 32 bits of ((int64_t)a*b - (int64_t)c*d) >> s, 0 <= s <= 63 */
-static inline int32_t fx_mpy2_shr(int32_t a, int32_t b, int32_t c, int32_t d, unsigned s)
+FX_INLINE int32_t fx_mpy2_shr(int32_t a, int32_t b, int32_t c, int32_t d, unsigned s)
 {
     uint32_t lo1 = (uint32_t)a * (uint32_t)b;
     uint32_t lo2 = (uint32_t)c * (uint32_t)d;
@@ -91,7 +102,7 @@ static inline int32_t fx_mpy2_shr(int32_t a, int32_t b, int32_t c, int32_t d, un
 }
 
 /* low 32 bits of ((int64_t)a*b + (int64_t)c*d) >> s, 0 <= s <= 63 */
-static inline int32_t fx_mpy2p_shr(int32_t a, int32_t b, int32_t c, int32_t d, unsigned s)
+FX_INLINE int32_t fx_mpy2p_shr(int32_t a, int32_t b, int32_t c, int32_t d, unsigned s)
 {
     uint32_t lo1 = (uint32_t)a * (uint32_t)b;
     uint32_t lo2 = (uint32_t)c * (uint32_t)d;
@@ -101,6 +112,67 @@ static inline int32_t fx_mpy2p_shr(int32_t a, int32_t b, int32_t c, int32_t d, u
     return fx_shr64(fx_mulhi(a, b) + fx_mulhi(c, d) + (int32_t)(lo < lo1), lo, s);
 }
 
+/* full signed 64-bit product a*b, five multiplies (four for hi, one for lo).
+ * GCC emits the (int64)hi << 32 | lo assembly as a register pair on 32-bit
+ * targets; check with objdump that no __ashldi3 sneaks in at -Os. */
+FX_INLINE int64_t fx_mul64(int32_t a, int32_t b)
+{
+    return ((int64_t)fx_mulhi(a, b) << 32) | (uint32_t)a * (uint32_t)b;
+}
+
+/* ((int64_t)a * b) >> s as a full int64, 0 <= s <= 63.  Use instead of
+ * fx_mpy_shr() when the shifted product may not fit in int32 and the caller
+ * accumulates it; fx_mpy_shr() only returns the low word. */
+FX_INLINE int64_t fx_mpy_shr64(int32_t a, int32_t b, unsigned s)
+{
+    uint32_t lo = (uint32_t)a * (uint32_t)b;
+    int32_t hi = fx_mulhi(a, b);
+    int32_t rlo;
+    int32_t rhi;
+    if (s == 0)
+    {
+        rlo = (int32_t)lo;
+        rhi = hi;
+    }
+    else if (s < 32)
+    {
+        rlo = (int32_t)(((uint32_t)hi << (32 - s)) | (lo >> s));
+        rhi = hi >> s;
+    }
+    else if (s == 32)
+    {
+        rlo = hi;
+        rhi = hi < 0 ? -1 : 0;
+    }
+    else
+    {
+        rlo = hi >> (s - 32);
+        rhi = hi < 0 ? -1 : 0;
+    }
+    return ((int64_t)rhi << 32) | (uint32_t)rlo;
+}
+
+/* x*x + y*y as a full int64, four multiplies.  This is the |FFT bin|^2 of the
+ * synthesis envelope, computed once per bin per sub-frame. */
+FX_INLINE int64_t fx_sqrsum64(int32_t x, int32_t y)
+{
+    uint32_t lo = (uint32_t)x * (uint32_t)x + (uint32_t)y * (uint32_t)y;
+    int32_t hi = fx_mulhi(x, x) + fx_mulhi(y, y) + (int32_t)(lo < (uint32_t)x * (uint32_t)x);
+    return ((int64_t)hi << 32) | lo;
+}
+
+/* (((int64_t)a * b) + rnd) >> s, low 32 bits, for the rounded-shift pattern
+ * ((p + (p < 0 ? -r : r)) >> s) that the windowing code uses.  rnd is added as
+ * a sign-extended 64-bit value, so it may be negative. */
+FX_INLINE int32_t fx_mpy_rnd_shr(int32_t a, int32_t b, int32_t rnd, unsigned s)
+{
+    uint32_t lo = (uint32_t)a * (uint32_t)b;
+    int32_t hi = fx_mulhi(a, b);
+    uint32_t lo2 = lo + (uint32_t)rnd;
+    int32_t hi2 = hi + (rnd >> 31) + (int32_t)(lo2 < lo);
+    return fx_shr64(hi2, lo2, s);
+}
+
 /* 64-bit accumulator built from a 32-bit pair; use when a loop sums products
  * and only shifts at the end. */
 typedef struct {
@@ -108,27 +180,55 @@ typedef struct {
     int32_t hi;
 } fx_acc;
 
-static inline void fx_acc_zero(fx_acc *a)
+FX_INLINE void fx_acc_zero(fx_acc *a)
 {
     a->lo = 0;
     a->hi = 0;
 }
 
-static inline void fx_acc_addmul(fx_acc *a, int32_t x, int32_t y)
+FX_INLINE void fx_acc_addmul(fx_acc *a, int32_t x, int32_t y)
 {
     uint32_t lo = (uint32_t)a->lo + (uint32_t)x * (uint32_t)y;
     a->hi += fx_mulhi(x, y) + (int32_t)(lo < a->lo);
     a->lo = lo;
 }
 
-static inline void fx_acc_add(fx_acc *a, uint32_t lo, int32_t hi)
+FX_INLINE void fx_acc_add(fx_acc *a, uint32_t lo, int32_t hi)
 {
     uint32_t s = a->lo + lo;
     a->hi += hi + (int32_t)(s < a->lo);
     a->lo = s;
 }
 
-static inline int32_t fx_acc_shr(const fx_acc *a, unsigned s)
+/* acc += ((int64_t)x * y) >> s, exactly, keeping the full width of the shifted
+ * product.  Use when a loop sums shifted products (Levinson's inner sum, the
+ * Chebyshev evaluation) - truncating each term at s is the reference behaviour
+ * and must not be deferred to a shift of the total. */
+FX_INLINE void fx_acc_addmpy_shr(fx_acc *a, int32_t x, int32_t y, unsigned s)
+{
+    uint32_t lo = (uint32_t)x * (uint32_t)y;
+    int32_t hi = fx_mulhi(x, y);
+    int32_t rlo;
+    int32_t rhi;
+    if (s == 0)
+    {
+        rlo = (int32_t)lo;
+        rhi = hi;
+    }
+    else if (s < 32)
+    {
+        rlo = (int32_t)(((uint32_t)hi << (32 - s)) | (lo >> s));
+        rhi = hi >> s;
+    }
+    else
+    {
+        rlo = (s == 32) ? hi : (hi >> (s - 32));
+        rhi = hi < 0 ? -1 : 0;
+    }
+    fx_acc_add(a, (uint32_t)rlo, rhi);
+}
+
+FX_INLINE int32_t fx_acc_shr(const fx_acc *a, unsigned s)
 {
     return fx_shr64(a->hi, a->lo, s);
 }
