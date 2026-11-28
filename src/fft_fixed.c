@@ -9,6 +9,7 @@
  */
 
 #include "fft_fixed.h"
+#include "fx_mul.h"
 
 #include <string.h>
 
@@ -166,19 +167,50 @@ const int32_t fft_hw_sin[128] = {
   dominant M4 decode cost).  The NEG instantiation must stay in this
   file (not a shared inline) or -Os stops folding it.
 */
+/* j = 0 butterflies: the twiddle is exactly e^{-j0} = (2^31-1, 0) in Q31, so
+ * the four products collapse.  Note this is NOT the identity: the Q31
+ * truncation gives (v*(2^31-1)) >> 31 == v - ceil(v/2^31), i.e. v-1 for
+ * v > 0, v+1 for v == INT32_MIN, and v otherwise.  Unscaled FFT stages do
+ * reach INT32_MIN, so all three cases are handled here; the guest bench
+ * changed BITS3200 until the INT32_MIN case was included.
+ * 255 of the 1024 butterflies per 256-point transform take this path, which
+ * also skips the twiddle-table fetch (no cache, execute-in-place here). */
+static inline int32_t fx_q31_maxmul(int32_t v)
+{
+    if (v > 0)
+        return v - 1;
+    if (v == INT32_MIN)
+        return v + 1;
+    return v;
+}
+
+#define BUTTERFLY_UNITY                                                        \
+    do {                                                                       \
+        for (uint32_t base = 0; base < FFT_FIXED_N; base += len) {             \
+            int32_t ar = x[base + half].r;                                     \
+            int32_t ai = x[base + half].i;                                     \
+            int32_t tr = fx_q31_maxmul(ar);                                    \
+            int32_t ti0 = fx_q31_maxmul(ai);                                   \
+            int32_t ur = x[base].r;                                            \
+            int32_t ui = x[base].i;                                            \
+            x[base + half].r = ur - tr;                                        \
+            x[base + half].i = ui - ti0;                                       \
+            x[base].r = ur + tr;                                               \
+            x[base].i = ui + ti0;                                              \
+        }                                                                      \
+    } while (0)
+
 #define BUTTERFLY_STAGE(NEG)                                                   \
     do {                                                                       \
         for (uint32_t base = 0; base < FFT_FIXED_N; base += len) {             \
-            for (uint32_t j = 0; j < half; j++) {                              \
+            for (uint32_t j = 1; j < half; j++) {                              \
                 uint32_t ti = j * tstep;                                       \
                 int32_t wr = fft_tw_cos[ti];                                   \
                 int32_t wi = NEG ? -fft_tw_sin[ti] : fft_tw_sin[ti];           \
                 int32_t ar = x[base + j + half].r;                             \
                 int32_t ai = x[base + j + half].i;                             \
-                int32_t tr = (int32_t)(((int64_t)ar * wr                       \
-                                        - (int64_t)ai * wi) >> 31);            \
-                int32_t ti_ = (int32_t)(((int64_t)ar * wi                      \
-                                         + (int64_t)ai * wr) >> 31);           \
+                int32_t tr = fx_mpy2_shr(ar, wr, ai, wi, 31);                  \
+                int32_t ti_ = fx_mpy2p_shr(ar, wi, ai, wr, 31);                \
                 int32_t ur = x[base + j].r;                                    \
                 int32_t ui = x[base + j].i;                                    \
                 x[base + j + half].r = ur - tr;                                \
@@ -206,6 +238,9 @@ static void fft_complex(cpx_q_t *x, int sign)
     for (uint32_t len = 2; len <= FFT_FIXED_N; len <<= 1) {
         uint32_t half = len >> 1;
         uint32_t tstep = FFT_FIXED_N / len; /* twiddle index step */
+        BUTTERFLY_UNITY; /* j = 0: twiddle is exactly 1, no products needed */
+        if (half == 1)
+            continue; /* the len == 2 stage is entirely unity twiddles */
         if (sign > 0)
             BUTTERFLY_STAGE(1);
         else
@@ -256,10 +291,8 @@ void fft_real_fwd512(const int32_t *time, cpx_q_t *freq, cpx_q_t *scratch)
             wr = -fft_hw_cos[256 - k];
             wi = fft_hw_sin[256 - k];
         }
-        int64_t tr = (int64_t)Br * wr - (int64_t)Bi * wi;
-        int64_t ti = (int64_t)Br * wi + (int64_t)Bi * wr;
-        int32_t cr = (int32_t)(tr >> 31);
-        int32_t ci = (int32_t)(ti >> 31);
+        int32_t cr = fx_mpy2_shr(Br, wr, Bi, wi, 31);
+        int32_t ci = fx_mpy2p_shr(Br, wi, Bi, wr, 31);
         /* X[k] = A - j*tw*B with A, B halved: -j*(cr + j*ci) = ci - j*cr */
         freq[k].r = (Ar + ci) >> 1;
         freq[k].i = (Ai - cr) >> 1;
@@ -305,10 +338,8 @@ void fft_real_inv512(const cpx_q_t *freq, int32_t *time, cpx_q_t *scratch)
             wr = -fft_hw_cos[256 - k];
             wi = -fft_hw_sin[256 - k];
         }
-        int64_t tr = (int64_t)Dr * wr - (int64_t)Di * wi;
-        int64_t ti = (int64_t)Dr * wi + (int64_t)Di * wr;
-        int32_t cr = (int32_t)(tr >> 31);
-        int32_t ci = (int32_t)(ti >> 31);
+        int32_t cr = fx_mpy2_shr(Dr, wr, Di, wi, 31);
+        int32_t ci = fx_mpy2p_shr(Dr, wi, Di, wr, 31);
         /* j * (cr + j*ci) = -ci + j*cr */
         scratch[k].r = Gr - ci;
         scratch[k].i = Gi + cr;

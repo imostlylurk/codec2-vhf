@@ -1,5 +1,6 @@
 #include "codec2_internal.h"
 #include "nlp.h"
+#include "fx_mul.h"
 #include <string.h>
 
 
@@ -40,7 +41,7 @@ static int32_t post_process_sub_multiples(int64_t *Fw, int64_t gmax, int gmax_bi
     mult = 2;
     min_bin = PE_FFT_SIZE * DEC / P_MAX;
     cmax_bin = gmax_bin;
-    prev_f0_bin = (int)(((int64_t)prev_f0 * 20972) >> 32); /* f0 * 2560 / 8000 */
+    prev_f0_bin = fx_mpy_shr(prev_f0, 20972, 32); /* f0 * 2560 / 8000 */
 
     while (gmax_bin / mult >= min_bin)
     {
@@ -114,7 +115,7 @@ void nlp(
     for (int i = START_POS; i < m; i++)
     { /* notch filter at DC */
         notch = fp_sat32((int64_t)nlp->sq[i] - nlp->mem_x +
-                         (((int64_t)nlp->mem_y * COEFF_Q15) >> 15));
+                         fx_mpy_shr(nlp->mem_y, COEFF_Q15, 15));
         nlp->mem_x = nlp->sq[i];
         nlp->mem_y = notch;
         nlp->sq[i] = notch + 1; /* With 0 input vectors to codec,
@@ -134,26 +135,27 @@ void nlp(
     for (int i = 0; i < d; i++)
     {
         int idx = START_POS + NLP_NPHASE * i;
-        int64_t acc = 0;
+        fx_acc acc;
+        fx_acc_zero(&acc);
 
         for (int p = 0; p < NLP_NPHASE; p++)
         {
             const int32_t *restrict h = &nlp_fir_poly_q20[p * NLP_TAPS_PP];
             int base = idx - p;
 
-            acc += (int64_t)h[0] * nlp->sq[base - 0 * NLP_NPHASE];
-            acc += (int64_t)h[1] * nlp->sq[base - 1 * NLP_NPHASE];
-            acc += (int64_t)h[2] * nlp->sq[base - 2 * NLP_NPHASE];
-            acc += (int64_t)h[3] * nlp->sq[base - 3 * NLP_NPHASE];
-            acc += (int64_t)h[4] * nlp->sq[base - 4 * NLP_NPHASE];
-            acc += (int64_t)h[5] * nlp->sq[base - 5 * NLP_NPHASE];
-            acc += (int64_t)h[6] * nlp->sq[base - 6 * NLP_NPHASE];
-            acc += (int64_t)h[7] * nlp->sq[base - 7 * NLP_NPHASE];
-            acc += (int64_t)h[8] * nlp->sq[base - 8 * NLP_NPHASE];
-            acc += (int64_t)h[9] * nlp->sq[base - 9 * NLP_NPHASE];
+            fx_acc_addmul(&acc, h[0], nlp->sq[base - 0 * NLP_NPHASE]);
+            fx_acc_addmul(&acc, h[1], nlp->sq[base - 1 * NLP_NPHASE]);
+            fx_acc_addmul(&acc, h[2], nlp->sq[base - 2 * NLP_NPHASE]);
+            fx_acc_addmul(&acc, h[3], nlp->sq[base - 3 * NLP_NPHASE]);
+            fx_acc_addmul(&acc, h[4], nlp->sq[base - 4 * NLP_NPHASE]);
+            fx_acc_addmul(&acc, h[5], nlp->sq[base - 5 * NLP_NPHASE]);
+            fx_acc_addmul(&acc, h[6], nlp->sq[base - 6 * NLP_NPHASE]);
+            fx_acc_addmul(&acc, h[7], nlp->sq[base - 7 * NLP_NPHASE]);
+            fx_acc_addmul(&acc, h[8], nlp->sq[base - 8 * NLP_NPHASE]);
+            fx_acc_addmul(&acc, h[9], nlp->sq[base - 9 * NLP_NPHASE]);
         }
 
-        nlp->sq_fir[NDEC - d + i] = (int32_t)(acc >> 20); /* Q20 taps */
+        nlp->sq_fir[NDEC - d + i] = fx_acc_shr(&acc, 20); /* Q20 taps */
     }
 
     /* Decimate and DFT.  The unscaled 512-point FFT needs sum|x| < 2^31;
@@ -179,7 +181,7 @@ void nlp(
 
     for (int i = 0; i < NDEC; i++)
     {
-        nlp->fftr_buff[i] = (int32_t)(((int64_t)nlp->sq_fir[i] * nlp->w[i]) >> shift);
+        nlp->fftr_buff[i] = fx_mpy_shr(nlp->sq_fir[i], nlp->w[i], shift);
     }
 
     /* Fw is int64[257], layout-identical to 257 complex slots, so the
@@ -190,7 +192,11 @@ void nlp(
     {
         int32_t fr = ((cpx_q_t *)Fw)[i].r;
         int32_t fi = ((cpx_q_t *)Fw)[i].i;
-        Fw[i] = (int64_t)fr * fr + (int64_t)fi * fi;
+        fx_acc p;
+        fx_acc_zero(&p);
+        fx_acc_addmul(&p, fr, fr);
+        fx_acc_addmul(&p, fi, fi);
+        Fw[i] = ((int64_t)p.hi << 32) | p.lo;
     }
 
     /* express everything in f0, as pitch in samples is dep on Fs */
