@@ -47,6 +47,11 @@ _Static_assert(sizeof(cpx_q_t) == 2 * sizeof(int32_t),
   fully consumed before any output is written).
 */
 void fft_real_fwd512(const int32_t *time, cpx_q_t *freq, cpx_q_t *scratch);
+/* Same result as fft_real_fwd512() when only the first nz of the 512 input
+ * samples can be non-zero (an LPC polynomial padded to 512).  Skips the
+ * butterflies whose inputs are provably zero; nz outside 1..15 takes the dense
+ * path.  See the comment at the definition for the exactness argument. */
+void fft_real_fwd512_sparse(const int32_t *time, cpx_q_t *freq, cpx_q_t *scratch, int nz);
 
 /*
   512-point real inverse FFT (unscaled Hermitian inverse).

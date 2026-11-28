@@ -360,3 +360,33 @@ of that file has the sed command).  Do not read this as a codec win: it says wha
 the bench's C library costs.  If the HR_C7000 SDK ships assembler memset/memcpy,
 the real codec is no slower than this; if it ships byte loops, it is slower than
 this table by roughly that amount.
+
+## Pruned forward FFT for a sparse input
+
+`aks_to_mag2()` transforms an LPC polynomial of 11 taps padded to 512 points, twice per sub-frame,
+and the encoder's analysis window path never touches it.  `fft_real_fwd512_sparse()` takes `nz` and
+skips what it can prove: 454 of the 1024 butterflies per transform have two zero inputs (skipped
+outright - the buffer was zeroed and nothing else writes them), and 250 more have a zero *twiddled*
+input, which needs no products at all because the output pair is `(u, u)`.  Liveness travels as a
+sorted run list, because a per-butterfly test on CK803S costs about as much as the cheapest
+butterfly.  The last two of eight stages run dense.
+
+Decode 3200 1,011,109 -> 913,093 insns/frame (-9.7 %), cumulative -62.7 % against the
+pre-optimisation tree; worst 3200 frame 6.19 ms at 168 MHz and CPI 1.  Whole bench run
+869,346,692 instructions (-58.6 %).  Encode is untouched (it has no sparse transform).  Text
+79,252 -> 80,760: this trades 1.5 kB of execute-in-place text for 98,000 fewer instructions per
+decode frame, which on a core with no cache is not automatically a win in cycles - the instruction
+count is certain, the fetch cost is not.
+
+Bit-exact, and checked three ways: `test/fft_sparse_equiv.c` compares sparse against dense over
+36,000 cases (nz 1, 2, 3, 10, 11, 12, 15, 16, 40 and 0, with INT32_MIN and INT32_MAX among the
+inputs) and reports zero mismatches and zero fallbacks; host bitstreams unchanged and decoded audio
+byte-identical at all three rates; guest hashes unchanged.  The unpack half was factored out into
+`unpack_real_512()` and shared, so the two paths cannot drift.
+
+The first version was worth only -2.4 %.  It decided "dense now" from the *span* of the live runs,
+and the live slots of a short polynomial sit at bit-reversed positions - 0, 128, 64, 192, 32, 160 -
+so the span was 193 from the very first stage and the pruner gave up immediately; the 2.4 % that
+did arrive came only from deleting the 2 kB input copy and the bit-reversal pass.  Switching the
+criterion to run density (`nlive >= N/2`) found the rest.  Recorded because the bug was invisible to
+every correctness check that ran: the output was right in both versions.

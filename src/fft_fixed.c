@@ -196,16 +196,10 @@ static void fft_complex(cpx_q_t *x, int sign)
     }
 }
 
-void fft_real_fwd512(const int32_t *time, cpx_q_t *freq, cpx_q_t *scratch)
-{
-    /* pack even samples in re, odd samples in im; consumes all of
-       time in one copy so the whole input is read before any output
-       is written below (time may alias freq) */
-    memcpy(scratch, time, FFT_FIXED_N * sizeof(cpx_q_t));
+/* Unpack a 256-point packed spectrum Z to the 512-point real spectrum.
+   Shared by fft_real_fwd512() and fft_real_fwd512_sparse() so the two cannot
+   drift apart - the transform is only bit-exact if this half is identical.
 
-    fft_complex(scratch, -1);
-
-    /*
       Unpack to the 512-point real spectrum, bins 0..256:
         X[0]   = Z0.r + Z0.i          (real)
         X[256] = Z0.r - Z0.i          (real)
@@ -215,7 +209,9 @@ void fft_real_fwd512(const int32_t *time, cpx_q_t *freq, cpx_q_t *scratch)
                  tw = e^{-j pi k / 256}
       Bins 257..511 are the Hermitian partners of 1..255 and are not
       stored; callers mirror them when needed.
-    */
+*/
+static void unpack_real_512(const cpx_q_t *scratch, cpx_q_t *freq)
+{
     freq[0].r = scratch[0].r + scratch[0].i;
     freq[0].i = 0;
     freq[256].r = scratch[0].r - scratch[0].i;
@@ -245,6 +241,212 @@ void fft_real_fwd512(const int32_t *time, cpx_q_t *freq, cpx_q_t *scratch)
         freq[k].r = (Ar + ci) >> 1;
         freq[k].i = (Ai - cr) >> 1;
     }
+}
+
+void fft_real_fwd512(const int32_t *time, cpx_q_t *freq, cpx_q_t *scratch)
+{
+    /* pack even samples in re, odd samples in im; consumes all of
+       time in one copy so the whole input is read before any output
+       is written below (time may alias freq) */
+    memcpy(scratch, time, FFT_FIXED_N * sizeof(cpx_q_t));
+
+    fft_complex(scratch, -1);
+
+    unpack_real_512(scratch, freq);
+}
+
+/* Bit reversal of a packed index for FFT_FIXED_N = 256. */
+static uint32_t fx_br8(uint32_t i)
+{
+    uint32_t r = 0;
+    for (int k = 0; k < 8; k++)
+        r = (r << 1) | ((i >> k) & 1u);
+    return r;
+}
+
+#ifdef C2VHF_FFT_STATS
+/* Counts how often the pruned stages had to fall back to dense, so the
+ * structural assumption below is measurable.  Host-only build flag. */
+#include <stdio.h>
+static unsigned long fft_prune_fallbacks;
+__attribute__((destructor)) static void fft_stats_dump(void)
+{
+    fprintf(stderr, "fft sparse fallbacks to dense: %lu\n", fft_prune_fallbacks);
+}
+#define FFT_STATS_FALLBACK() (fft_prune_fallbacks++)
+#else
+#define FFT_STATS_FALLBACK() ((void)0)
+#endif
+
+/*
+  Forward transform of a real sequence whose first nz of FFT_FIXED_N*2
+  samples may be non-zero and the rest are zero: an LPC polynomial padded to
+  512 points, where nz = LPC_ORD + 1 = 11.
+
+  Bit-exact against fft_real_fwd512() on the same input, by two observations:
+
+    - a butterfly with both inputs zero writes two zeros, and this buffer only
+      reaches that state from the explicit zeroing below, so skipping it leaves
+      exactly the same values behind;
+    - a butterfly whose *twiddled* input is zero needs no products at all: the
+      output pair is (u, u).
+
+  Which butterflies are live travels as a sorted run list rather than being
+  tested per butterfly: on CK803S a test costs about as much as the cheapest
+  butterfly, so a test-driven prune gives back what it saves.  The live slots
+  start at the bit-reversals of 0..(nz+1)/2-1 - for 11 taps that is 0, 128,
+  64, 192, 32 and 160 - and every run doubles per stage, so the live set stays
+  a union of whole half-blocks whose low half is live.  For 11 taps that leaves
+  454 of the 1024 butterflies per transform dead and 250 more taking the
+  no-product path; the last two of eight stages run dense, once half the buffer
+  is live.
+
+  The case the pruned loop does not implement is a live high half whose low
+  counterpart is dead, which would need the product with u = 0.  It cannot
+  happen for this input family, but it is checked before the stage writes
+  anything and the rest of the transform then runs dense, so a different nz
+  costs speed rather than correctness.
+
+  Costs 260 bytes of stack for the liveness map.  npack > 8 (nz > 15) is not
+  worth pruning and takes the dense path.
+*/
+void fft_real_fwd512_sparse(const int32_t *time, cpx_q_t *freq, cpx_q_t *scratch, int nz)
+{
+    int npack = (nz + 1) >> 1;
+    if (npack < 1 || npack > 8) {
+        fft_real_fwd512(time, freq, scratch);
+        return;
+    }
+
+    cpx_q_t *x = scratch;
+    memset(x, 0, FFT_FIXED_N * sizeof(*x));
+    uint8_t live[FFT_FIXED_N];
+    memset(live, 0, sizeof(live));
+
+    int32_t pos[8];
+    int npos = 0;
+    for (int m = 0; m < npack; m++) {
+        uint32_t p = fx_br8((uint32_t)m);
+        x[p].r = time[2 * m];
+        x[p].i = time[2 * m + 1];
+        live[p] = 1;
+        int k = npos++;
+        while (k > 0 && pos[k - 1] > (int32_t)p) {
+            pos[k] = pos[k - 1];
+            k--;
+        }
+        pos[k] = (int32_t)p;
+    }
+
+    int32_t rs[9], re[9];
+    int nrun = 0;
+    int nlive = 0;
+    for (int k = 0; k < npos; k++) {
+        if (nrun && pos[k] == re[nrun - 1])
+            re[nrun - 1] = pos[k] + 1;
+        else {
+            rs[nrun] = pos[k];
+            re[nrun] = pos[k] + 1;
+            nrun++;
+        }
+        nlive++;
+    }
+
+    int dense = 0;
+    for (uint32_t len = 2; len <= FFT_FIXED_N; len <<= 1) {
+        uint32_t half = len >> 1;
+        uint32_t tstep = FFT_FIXED_N / len;
+
+        /* Density, not span: the live slots of a short polynomial start at
+           bit-reversed positions, so they are scattered across the whole
+           buffer while still being only a handful of them.  Measuring the
+           span instead gives up on pruning at the first stage. */
+        if (dense || nlive >= FFT_FIXED_N / 2) {
+            dense = 1;
+            BUTTERFLY_UNITY;
+            if (half == 1)
+                continue;
+            BUTTERFLY_STAGE(0);
+            continue;
+        }
+
+        /* a live high half over a dead low half needs products this loop does
+           not carry; decided before anything is written */
+        int orphan = 0;
+        for (int r = 0; r < nrun && !orphan; r++)
+            for (int w = rs[r]; w < re[r]; w++)
+                if ((w & (int)(len - 1)) >= (int)half && !live[w - (int)half]) {
+                    orphan = 1;
+                    break;
+                }
+        if (orphan) {
+            FFT_STATS_FALLBACK();
+            dense = 1;
+            BUTTERFLY_UNITY;
+            if (half == 1)
+                continue;
+            BUTTERFLY_STAGE(0);
+            continue;
+        }
+
+        for (int r = 0; r < nrun; r++) {
+            int s = rs[r], e = re[r];
+            for (int base = s & -(int)len; base < e; base += (int)len) {
+                int lo = (s > base) ? s : base;
+                int hi = (e < base + (int)half) ? e : base + (int)half;
+                for (int u = lo; u < hi; u++) {
+                    int v = u + (int)half;
+                    int32_t ur = x[u].r, ui = x[u].i;
+                    if (!live[v]) {
+                        /* twiddled input is zero: the pair is (u, u) */
+                        x[v].r = ur;
+                        x[v].i = ui;
+                        live[v] = 1;
+                        continue;
+                    }
+                    int32_t ar = x[v].r, ai = x[v].i;
+                    int32_t tr, tii;
+                    if (u == base) {
+                        tr = ar;
+                        tii = ai;
+                    } else {
+                        uint32_t tix = (uint32_t)(u - base) * tstep;
+                        int32_t wr = fft_tw_cos[tix];
+                        int32_t wi = -fft_tw_sin[tix];
+                        tr = fx_mpy16_shr(ar, wr, 15) - fx_mpy16_shr(ai, wi, 15);
+                        tii = fx_mpy16_shr(ar, wi, 15) + fx_mpy16_shr(ai, wr, 15);
+                    }
+                    x[v].r = ur - tr;
+                    x[v].i = ui - tii;
+                    x[u].r = ur + tr;
+                    x[u].i = ui + tii;
+                }
+            }
+        }
+
+        /* Each run grows by half to cover the partners it just wrote.  The
+           bound is deliberately conservative: an over-live slot only causes a
+           butterfly that writes zeros, never a wrong value. */
+        for (int r = 0; r < nrun; r++)
+            re[r] += (int)half;
+        int w = 0;
+        for (int r = 1; r < nrun; r++) {
+            if (rs[r] <= re[w]) {
+                if (re[r] > re[w])
+                    re[w] = re[r];
+            } else {
+                w++;
+                rs[w] = rs[r];
+                re[w] = re[r];
+            }
+        }
+        nrun = w + 1;
+        nlive = 0;
+        for (int r = 0; r < nrun; r++)
+            nlive += re[r] - rs[r];
+    }
+
+    unpack_real_512(x, freq);
 }
 
 void fft_real_inv512(const cpx_q_t *freq, int32_t *time, cpx_q_t *scratch)

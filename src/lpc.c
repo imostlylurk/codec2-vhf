@@ -495,7 +495,7 @@ void aks_to_mag2(codec2_decoder_t *c2,
         g >>= 1;
     }
 
-    fft_real_fwd512(a, Awg, scratch);
+    fft_real_fwd512_sparse(a, Awg, scratch, LPC_ORD + 1);
 
     /* convert to log2(A2g) in-place: the int32 log2 values compact
        into the first 128 cpx slots, overwriting the cpx data at lower
@@ -509,13 +509,14 @@ void aks_to_mag2(codec2_decoder_t *c2,
     }
 
     /* FFT of A(z) into [0..256]: overlaps the consumed ag input and
-       scratch[0]; fft_real_fwd512 reads its whole input before
-       writing any output, so the overlap is safe */
+       scratch[0]; the transform reads its input before writing any
+       output (the sparse form only ever reads the first LPC_ORD+1
+       samples), so the overlap is safe */
     memset(a, 0, FFT_ENC * sizeof(int32_t));
     for (int i = 0; i <= LPC_ORD; i++)
         a[i] = ak[i];
 
-    fft_real_fwd512(a, Aw, scratch);
+    fft_real_fwd512_sparse(a, Aw, scratch, LPC_ORD + 1);
 
     /* per-bin post-filtered power spectrum, log domain:
        log2 Pw = 0.2*log2(A2g) - 1.2*log2(A2)  (A2 read back from Aw)
