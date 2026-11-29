@@ -414,7 +414,7 @@ Two things the gate caught that no hash would have:
 CK803S, `-Os`, 600-frame harness, this tree (`csky/out/ic_md.txt`):
 
 ```
-task       HEAD mean     now      delta    worst frame   ms@168  ms@192   (budget 20 ms)
+task       HEAD mean     now      delta    worst frame   ms@168  ms@192   (period: 20 ms at 3200, 40 ms at 1600/1300)
 enc3200    2,156,422  1,010,828    -0.1 %      1,144,511    6.81    5.96
 dec3200    2,444,782    810,814   -11.2 %        923,184    5.50    4.81
 enc1600    4,309,479  2,011,671    -0.4 %      2,270,963   13.52   11.83
@@ -459,16 +459,40 @@ Mitigations considered:
   exactly 1.0 rather than 1 - 2^-15.
 * Round-to-nearest at the butterfly products, and the synthesis post-filter: both
   tried earlier, neither improved segmental SNR.
-* Reverting Q15 is not affordable.  Measured on the same tree: encode +41 %,
-  decode +93 %; worst 1300 bit/s decode frame goes to 20.04 ms against a 20 ms
-  budget at 168 MHz, and 1600 decode to 19.70 ms.  The mode that motivated the
-  work would be the one that misses its deadline.
+* Reverting Q15.  Measured on the same tree: encode +41 %, decode +93 %.  The
+  first reading of this - "it misses the frame deadline" - was wrong, and the
+  correction is worth writing down because the modes do not share a period:
+  `CODEC2_VHF_SAMPLES_PER_FRAME_3200` is 160 samples (20 ms) while the 1600 and
+  1300 modes are 320 samples (40 ms), so their budget is 6.72M cycles at 168 MHz,
+  not 3.36M.  Against the correct periods the revert fits everywhere:
+
+  ```
+  direction  mode   period   worst frame now (share)   worst frame no-Q15 (share)
+  encode     3200    20 ms        6.81 ms  (34.1 %)         9.32 ms  (46.6 %)
+  encode     1600    40 ms       13.52 ms  (33.8 %)        18.49 ms  (46.2 %)
+  encode     1300    40 ms       11.89 ms  (29.7 %)        16.87 ms  (42.2 %)
+  decode     3200    20 ms        5.50 ms  (27.5 %)        10.02 ms  (50.1 %)
+  decode     1600    40 ms       10.64 ms  (26.6 %)        19.70 ms  (49.3 %)
+  decode     1300    40 ms       10.99 ms  (27.5 %)        20.04 ms  (50.1 %)
+  ```
+
+  CPI headroom against the period on this tree (budget cycles / worst frame): 2.94
+  enc3200, 3.64 dec3200, 2.96 / 3.76 at 1600, 3.36 / 3.64 at 1300.
+
+  So the revert is a CPU-share decision, not a deadline miss.  It takes Codec2
+  from about a quarter of a core to about a half, per direction - encode on TX,
+  decode on RX, never both, since M17 is half duplex.  At 192 MHz the same worst
+  frames are 41-44 % of the period.  Whether half a core is spare on the C7000
+  next to the M17 modem, USB audio and VAD is a silicon measurement, and it is the
+  same unresolved CPI question that qualifies every other FITS statement here.
 * A hybrid - Q31 twiddles only in the real-FFT unpack stage, where the error
   reaches A[m] directly - costs about 0.3 % of a decode frame, but the recovery
   is bounded by that stage's share of the injected error, roughly a ninth: order
   0.002 STOI.  Not implemented, not measured.
 
-Conclusion taken: keep Q15.  0.021 STOI is below the level at which STOI
-differences are normally audible, and the alternative is losing the frame deadline
-at the low rates.  If intelligibility is ever prioritised over headroom, the
-hybrid above is the cheap first probe and the full revert the expensive one.
+Conclusion taken, and its real basis: keep Q15, because half a core per direction
+is a large ask next to the M17 modem, the audio path and VAD - not because the
+revert breaks a deadline, which it does not.  0.021 STOI is also below the level at
+which STOI differences are normally audible.  If someone measures the spare CPU on
+silicon and finds it, the revert is a legitimate option and is one commit; the
+hybrid above remains the cheap first probe if only part of the accuracy is wanted.
