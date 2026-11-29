@@ -390,3 +390,85 @@ so the span was 193 from the very first stage and the pruner gave up immediately
 did arrive came only from deleting the 2 kB input copy and the bit-reversal pass.  Switching the
 criterion to run density (`nlive >= N/2`) found the rest.  Recorded because the bug was invisible to
 every correctness check that ran: the output was right in both versions.
+
+## Removing the last libgcc 64-bit multiplies, and what the codec costs in intelligibility
+
+`__muldi3` is gone from the library (54 call sites).  The remaining call in the
+image is inside the bench rig's own counter wrapper.  The rewrites are three
+kinds, and the cheap ones are the point: plain int32 with the hardware 32/32
+divider where the numerator provably fits (`encode_Wo`, `encode_energy`), a shift
+where the divisor is a power of two, and `fx_mul64_wide()` - the low 64 bits from
+three 32x32 products - only where a factor really exceeds int32.
+
+Two things the gate caught that no hash would have:
+
+* `fp_acos_q24()` rewritten to int32 changed the *decoded audio* while leaving
+  the *bitstream* identical.  Negating `INT32_MIN` does not fit int32, and
+  `lpc.c` reaches that input (`xm * 2 == INT32_MIN`), so one LSP frequency moved.
+  The function now takes the wide path for that single input.
+* The first `fx_mul64_wide()` used `fx_mulhi()` for the halves product.  That is
+  the *signed* high half; the decomposition needs the unsigned one, which differs
+  by the other factor whenever the low half's top bit is set.  Wrong for 5.2M of
+  6M structured cases; `test/muldi_equiv.c` found it before any end-to-end test.
+
+CK803S, `-Os`, 600-frame harness, this tree (`csky/out/ic_md.txt`):
+
+```
+task       HEAD mean     now      delta    worst frame   ms@168  ms@192   (budget 20 ms)
+enc3200    2,156,422  1,010,828    -0.1 %      1,144,511    6.81    5.96
+dec3200    2,444,782    810,814   -11.2 %        923,184    5.50    4.81
+enc1600    4,309,479  2,011,671    -0.4 %      2,270,963   13.52   11.83
+dec1600    4,890,375  1,622,232   -11.2 %      1,786,845   10.64    9.31
+enc1300    3,940,940  1,733,266    -0.4 %      1,998,115   11.89   10.41
+dec1300    4,913,236  1,644,221   -11.2 %      1,846,527   10.99    9.62
+whole run 2,099,708,906 -> 820,482,140  (-60.9 % against the pre-optimisation tree)
+```
+
+### Intelligibility against the float-lineage `main` branch
+
+`tools/intelligibility.py` runs enc->dec loopback on the same input file in two
+build trees and scores each output against the *unprocessed* input with
+pystoi (`extended=True` for ESTOI), fs = 8 kHz.  Absolute values are low for an
+LPC vocoder - STOI is calibrated for wideband speech in noise - so only the
+paired difference means anything.  `d` is `main` minus the fixed-point build.
+
+```
+                          this tree      pristine fixed-point     main
+                          STOI  ESTOI    STOI  ESTOI            STOI  ESTOI
+hts1a    3200             0.689 0.535    0.707 0.563            0.717 0.584
+librivox 3200             0.632 0.495    0.645 0.517            0.645 0.518
+mean dSTOI vs main        +0.021          +0.006                -
+mean dESTOI vs main       +0.036          +0.013                -
+```
+
+Bitstreams are identical between the two branches on every file and mode, so this
+is entirely a decoder-reconstruction difference.  Decomposition, by rebuilding
+the same tree with the pre-Q15 transform (`csky/out/ic_nq.txt`):
+
+* **+0.006 STOI / +0.013 ESTOI predates all of this work** - it is the cost of
+  the fixed-point lineage, present in the tree before the first commit here.
+* **the other +0.016 STOI / +0.025 ESTOI is the Q15 twiddles**, and nothing else.
+  With the transform made exact again the numbers reproduce the pristine build to
+  four decimal places on all six file x mode cells, which is also the cleanest
+  proof that the multiply, sparse-FFT, libc and quantiser work changed no bit.
+
+Mitigations considered:
+
+* Round-to-nearest twiddle tables: already in place (table `k=2` is 32729, not
+  the truncated 32728), and unity twiddles are already special-cased so they are
+  exactly 1.0 rather than 1 - 2^-15.
+* Round-to-nearest at the butterfly products, and the synthesis post-filter: both
+  tried earlier, neither improved segmental SNR.
+* Reverting Q15 is not affordable.  Measured on the same tree: encode +41 %,
+  decode +93 %; worst 1300 bit/s decode frame goes to 20.04 ms against a 20 ms
+  budget at 168 MHz, and 1600 decode to 19.70 ms.  The mode that motivated the
+  work would be the one that misses its deadline.
+* A hybrid - Q31 twiddles only in the real-FFT unpack stage, where the error
+  reaches A[m] directly - costs about 0.3 % of a decode frame, but the recovery
+  is bounded by that stage's share of the injected error, roughly a ninth: order
+  0.002 STOI.  Not implemented, not measured.
+
+Conclusion taken: keep Q15.  0.021 STOI is below the level at which STOI
+differences are normally audible, and the alternative is losing the frame deadline
+at the low rates.  If intelligibility is ever prioritised over headroom, the
+hybrid above is the cheap first probe and the full revert the expensive one.
