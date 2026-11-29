@@ -1,4 +1,5 @@
 #include "codec2_internal.h"
+#include "fx_mul.h"
 #include "analysis.h"
 #include "nlp.h"
 #include "lpc.h"
@@ -31,18 +32,26 @@ static void make_analysis_window(
 	/* build Hann window, Q20 */
 	int64_t m = 0;
 
+	/* phase_j = floor(j * 2^32 / (NW-1)) computed in 32 bits.  With
+	   2^32 = q*(NW-1) + r folded at compile time, j*2^32/(NW-1) equals
+	   j*q + floor(j*r/(NW-1)); the first term is wanted modulo 2^32 anyway and
+	   the second is tiny because r is the remainder.  As a 64-bit divide by a
+	   constant this line was a libgcc reciprocal multiply. */
+	const uint32_t pq = (uint32_t)(((uint64_t)1 << 32) / (NW - 1));
+	const uint32_t pr = (uint32_t)(((uint64_t)1 << 32) - (uint64_t)pq * (NW - 1));
+
 	for (int j = 0; j < NW; j++)
 	{
-		uint32_t phase = (uint32_t)(((uint64_t)j << 32) / (NW - 1));
+		uint32_t phase = (uint32_t)((uint32_t)j * pq) + ((uint32_t)j * pr) / (uint32_t)(NW - 1);
 		int32_t val = (int32_t)(((2LL << 30) - fp_sin_q31(phase + 0x40000000u)) >> 11); /* Q20 */
 		int i = mp2 - nw2 + j;
 		w[i] = val;
-		m += (int64_t)val * val;
+		m += fx_mul64(val, val);
 	}
 
 	/* normalize: w_final(Q28) = wu(Q20) << 28 / sqrt(sum(wu^2) * 512),
 	   rounded to nearest */
-	int64_t denom = fp_isqrt64((uint64_t)m * 512);
+	int64_t denom = fp_isqrt64((uint64_t)m << 9);
 	for (int i = 0; i < M_PITCH; i++)
 		w[i] = (int32_t)(((int64_t)w[i] << 28) / denom);
 
@@ -137,7 +146,7 @@ static void two_stage_pitch_refinement(model_t *restrict model, const complex_t 
 	model->L = wo_to_L(model->Wo);
 
 	/* trap occasional round off issues with floor() */
-	if ((int64_t)model->Wo * model->L >= WO_GUARD_Q24)
+	if (fx_mul64(model->Wo, model->L) >= WO_GUARD_Q24)
 	{
 		model->L--;
 	}
@@ -351,7 +360,7 @@ void analyse_one_frame(
 	int32_t f0;
 	nlp(&c2->nlp, c2->Sn, &f0, &c2->prev_f0_enc, &c2->fft_buffer[257]);
 	/* Wo = 2*pi*f0/Fs: Wo_Q24 = (f0_Q16 * TWO_PI_Q24 / 8000) >> 16 */
-	model->Wo = (int32_t)((int64_t)f0 * TWO_PI_Q24 / 8000 >> 16);
+	model->Wo = (int32_t)(fx_mul64(f0, TWO_PI_Q24) / 8000 >> 16);
 	model->L = wo_to_L(model->Wo);
 
 	dft_speech(Sw, c2->Sn, c2->w);

@@ -1,4 +1,5 @@
 #include "fp_math.h"
+#include "fx_mul.h"
 
 /* fp_sin_tab: quarter-wave sine, 1025 entries Q31 over [0, pi/2] */
 static const int32_t fp_sin_tab[1025] = {
@@ -175,7 +176,7 @@ static inline int32_t fp_sin_lerp(uint32_t p)
 	uint32_t frac = p & 0xFFFFF;           /* 20 fractional bits */
 	int32_t a = fp_sin_tab[idx];
 	int32_t d = fp_sin_tab[idx + 1] - a;
-	return a + (int32_t)(((int64_t)d * frac) >> 20);
+	return a + fx_mpy_shr(d, (int32_t)frac, 20);
 }
 
 int32_t fp_sin_q31(uint32_t phase)
@@ -271,7 +272,7 @@ int32_t fp_log2_q16(int64_t vv)
 	int32_t a = fp_log2_tab[j];
 	int32_t d = fp_log2_tab[j + 1] - a;
 
-	return (msb << 16) + a + (int32_t)(((int64_t)d * frac) >> 16);
+	return (msb << 16) + a + fx_mpy_shr(d, (int32_t)frac, 16);
 }
 
 /* ------------------------------------------------------------------ */
@@ -286,14 +287,28 @@ int64_t fp_exp2_q31(int32_t x)
 	uint32_t frac = f & 0x3FF;
 	int32_t a = fp_exp2_tab[j];
 	int32_t d = fp_exp2_tab[j + 1] - a;
-	int64_t mant = a + (int32_t)(((int64_t)d * frac) >> 10);
+	int32_t mant = a + fx_mpy_shr(d, (int32_t)frac, 10);   /* 0 < mant <= 2^31-1 */
 
-	/* table holds 2^(f-1); multiply back by two */
-	if (xi >= 0)
-		return mant << (xi + 1);
+	/* The shifts are done on the 32-bit halves rather than on an int64: a
+	   variable 64-bit shift is a libgcc call on this core (__ashldi3 /
+	   __ashrdi3), and composing the result from halves is a pair of register
+	   moves.  mant fits uint32, which is what makes that possible. */
+	if (xi >= 0) {
+	    unsigned s = (unsigned)(xi + 1);
+	    uint32_t m = (uint32_t)mant;
+	    if (s >= 63)          /* out of range for the callers; see C2VHF_FP_STATS */
+	        s = 62;
+	    if (s == 0)
+	        return (int64_t)m;
+	    if (s < 32)
+	        return (int64_t)(((uint64_t)(m >> (32 - s)) << 32) | (m << s));
+	    return (int64_t)((uint64_t)(m << (s - 32)) << 32);
+	}
 	int32_t sh = -xi - 1;
 	if (sh == 0)
-		return mant;
+	    return mant;
+	if (sh >= 32)
+	    return 0;             /* mant < 2^(sh-1), so it rounds to zero */
 	/* round the final down-shift to half an LSB of the result */
-	return (mant + (1LL << (sh - 1))) >> sh;
+	return (int64_t)(((uint32_t)mant + (1u << (sh - 1))) >> sh);
 }

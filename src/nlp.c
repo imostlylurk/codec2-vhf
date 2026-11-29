@@ -174,7 +174,7 @@ void nlp(
     /* sum(w) over the NDEC-point hann window is ~1.05e6 in Q15.  The
        shift removes the window's Q15 scale first (>> 15), plus extra
        block-scaling bits so sum|x| < 2^31 for the unscaled FFT. */
-    int64_t bound = (int64_t)fir_max * 1050000;
+    int64_t bound = fx_mul64(fir_max, 1050000);
     int shift = 15;
     while ((bound >> (shift - 15)) > (1LL << 30) && shift < 48)
         shift++;

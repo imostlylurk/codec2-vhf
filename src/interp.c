@@ -1,4 +1,5 @@
 #include "codec2_internal.h"
+#include "fx_mul.h"
 #include "interp.h"
 
 void interp_Wo(
@@ -37,7 +38,10 @@ int32_t interp_energy(
 )
 {
     /* sqrt(prev*next) == (log prev + log next)/2 in the log domain */
-    return (int32_t)(((int64_t)prev_e + next_e) / 2);
+    /* Elog is a log2 magnitude in Q16 (|Elog| < 2^24 for any energy this
+       codec can produce), so the sum is an int32 and the divide is the
+       hardware 32/32 one; as int64 it costs a libgcc call. */
+    return (prev_e + next_e) / 2;
 }
 
 void interpolate_lsp(
@@ -58,8 +62,7 @@ void interpolate_lsp_ver2(
     int32_t weight) /* Q16 */
 {
     for (int i = 0; i < LPC_ORD; i++)
-        interp[i] = (int32_t)(((int64_t)(65536 - weight) * prev[i] +
-                               (int64_t)weight * next[i]) >> 16);
+        interp[i] = fx_mpy2p_shr(65536 - weight, prev[i], weight, next[i], 16);
 }
 
 /* Weighted Wo interpolation (1300 bps mode) */
@@ -79,8 +82,7 @@ void interp_Wo2(
     if (interp->voiced)
     {
         if (prev->voiced && next->voiced)
-            interp->Wo = (int32_t)(((int64_t)(65536 - weight) * prev->Wo +
-                                    (int64_t)weight * next->Wo) >> 16);
+            interp->Wo = fx_mpy2p_shr(65536 - weight, prev->Wo, weight, next->Wo, 16);
         if (!prev->voiced && next->voiced)
             interp->Wo = next->Wo;
         if (prev->voiced && !next->voiced)
@@ -97,6 +99,5 @@ void interp_Wo2(
 /* Weighted energy interpolation in the log domain (1300 bps mode) */
 int32_t interp_energy2(int32_t prev_e, int32_t next_e, int32_t weight)
 {
-    return (int32_t)(((int64_t)(65536 - weight) * prev_e +
-                      (int64_t)weight * next_e) >> 16);
+    return fx_mpy2p_shr(65536 - weight, prev_e, weight, next_e, 16);
 }

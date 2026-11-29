@@ -152,6 +152,35 @@ FX_INLINE int64_t fx_mpy_shr64(int32_t a, int32_t b, unsigned s)
     return ((int64_t)rhi << 32) | (uint32_t)rlo;
 }
 
+/* Full-width signed multiply, low 64 bits, wrapping exactly like a native 64-bit
+ * multiply: three 32x32 products, because the ah*bh term lands entirely above
+ * bit 63, and for the low 64 bits a 32x32 product reads the same signed or
+ * unsigned (the difference is a multiple of 2^64).  This is what a libgcc
+ * __muldi3 call computes, without the call: on CK803S the bsr/rts plus the
+ * register save/restore is a third of the helper.  Prefer the narrower helpers
+ * where the factors do fit int32 - they need one or two products, not three. */
+FX_INLINE int64_t fx_mul64_wide(int64_t a, int64_t b)
+{
+    uint32_t al = (uint32_t)a, ah = (uint32_t)((uint64_t)a >> 32);
+    uint32_t bl = (uint32_t)b, bh = (uint32_t)((uint64_t)b >> 32);
+    uint32_t lo = al * bl;
+    /* High half of the *unsigned* halves product.  fx_mulhi is the signed one
+       and the two differ by the other factor whenever the first is negative -
+       the first version of this helper used fx_mulhi directly and was wrong for
+       any a or b with the top bit of its low half set (fx_mul64_wide is checked
+       against the native multiply over structured and random 64-bit operands in
+       test/muldi_equiv.c; that check is what caught this). */
+    int32_t hi = fx_mulhi((int32_t)al, (int32_t)bl);
+    if ((int32_t)al < 0)
+        hi += (int32_t)bl;
+    if ((int32_t)bl < 0)
+        hi += (int32_t)al;
+    uint32_t mid = (uint32_t)hi
+                 + (uint32_t)fx_mul64((int32_t)ah, (int32_t)bl)
+                 + (uint32_t)fx_mul64((int32_t)al, (int32_t)bh);
+    return (int64_t)(((uint64_t)mid << 32) | lo);
+}
+
 /* ((int64_t)a * b) >> s where one factor is already wider than 32 bits.  The
  * fast path needs that factor to actually fit, which is a property of the
  * caller's scaling rather than of this helper, so it is checked and the rare
@@ -160,7 +189,16 @@ FX_INLINE int64_t fx_mpy_shr_wide(int64_t a, int32_t b, unsigned s)
 {
     if (a >= INT32_MIN && a <= INT32_MAX)
         return fx_mpy_shr64((int32_t)a, b, s);
-    return (a * b) >> s;
+    /* Wide case: still no libgcc.  The multiply is fx_mul64_wide and the shift
+       is done on the halves, because a variable 64-bit shift is itself a call
+       (__ashrdi3) on this core. */
+    int64_t p = fx_mul64_wide(a, (int64_t)b);
+    int32_t phi = (int32_t)((uint64_t)p >> 32);
+    uint32_t plo = (uint32_t)p;
+    /* High word of (p >> s): the sign for s >= 32, not another shift of phi -
+       (p >> s) >> 32 is p >> (s+32), which is out of the 64-bit range. */
+    int32_t rh = (s < 32) ? (phi >> s) : (phi >> 31);
+    return (int64_t)(((uint64_t)(uint32_t)rh << 32) | (uint32_t)fx_shr64(phi, plo, s));
 }
 
 /* x*x + y*y as a full int64, four multiplies.  This is the |FFT bin|^2 of the
@@ -243,5 +281,4 @@ FX_INLINE int32_t fx_acc_shr(const fx_acc *a, unsigned s)
 {
     return fx_shr64(a->hi, a->lo, s);
 }
-
 #endif /* FX_MUL_H */

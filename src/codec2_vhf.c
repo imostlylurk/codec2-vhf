@@ -1,5 +1,6 @@
 #include "codec2_vhf.h"
 #include "codec2_internal.h"
+#include "fx_mul.h"
 #include "analysis.h"
 #include "synthesis.h"
 #include "nlp.h"
@@ -44,7 +45,7 @@ void codec2_vhf_decoder_init(codec2_decoder_t *c2)
 	c2->prev_model_dec.voiced = 0;
 
 	for (int i = 0; i < LPC_ORD; i++)
-		c2->prev_lsps_dec[i] = (int32_t)((int64_t)i * LSP_INIT_Q24);
+		c2->prev_lsps_dec[i] = (int32_t)(i * LSP_INIT_Q24);
 
 	c2->prev_e_dec = 0; /* 1.0 in log2 domain */
 }

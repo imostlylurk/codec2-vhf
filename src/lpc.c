@@ -594,7 +594,7 @@ void aks_to_mag2(codec2_decoder_t *c2,
         else
         {
             lpc_stats_record(1);
-            mag = Em * gain_q22;
+            mag = fx_mul64_wide(Em, gain_q22);
         }
         int32_t Am = (int32_t)(fp_isqrt64((uint64_t)mag) >> 11); /* Q4 */
         if (Am > A_CLAMP_Q4)
