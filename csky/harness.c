@@ -11,6 +11,7 @@
 
 extern const int16_t hts1a[]; /* 24000 samples, 8 kHz s16 */
 #define N_SAMPLES 24000
+extern const int16_t librivox[]; /* 112320 samples, 8 kHz s16 */
 
 /* ---------------- output: smartl UART at 0x40015000 (word writes);
  * exit: bkpt (csky-qemu overlay maps bkpt16 to the host exit) -------- */
@@ -101,136 +102,104 @@ static uint32_t speech_sum(const int16_t *s, size_t n, uint32_t acc)
 
 /* ---------------- phases ---------------- */
 
-#define MAXF 150
+#define MAXF 800
 static uint8_t all_bits[MAXF][8];
 static void bc(const char *s){ sh_write0(s); }
-static int16_t out_speech[N_SAMPLES];
+#define OUT_MAX 112320
+static int16_t out_speech[OUT_MAX];
 
-static void phase(const char *name, char enc)
+static void phase(const char *tag, const char *mode, char enc)
 {
-	char *p = line;
-	const char *s;
-	for (s = "PHASE "; *s; s++) *p++ = *s;
-	for (s = name; *s; s++) *p++ = *s;
-	*p++ = enc ? 'E' : 'D';
-	*p++ = ' ';
-	p = emit_u(p, c_muldi); *p++ = ' ';
-	p = emit_u(p, c_divdi + c_udivdi); *p++ = ' ';
-	p = emit_u(p, c_ashr + c_ashl + c_lshr);
-	*p++ = '\n'; *p = 0;
-	sh_write0(line);
+	    char *p = line;
+	    const char *q;
+	    for (q = "PHASE "; *q; q++) *p++ = *q;
+	    for (q = tag; *q; q++) *p++ = *q;
+	    for (q = mode; *q; q++) *p++ = *q;
+	    *p++ = enc ? 'E' : 'D';
+	    *p++ = ' ';
+	    p = emit_u(p, c_muldi); *p++ = ' ';
+	    p = emit_u(p, c_divdi + c_udivdi); *p++ = ' ';
+	    p = emit_u(p, c_ashr + c_ashl + c_lshr);
+	    *p++ = '\n'; *p = 0;
+	    sh_write0(line);
+}
+
+/* one dataset: encode+decode loops per mode, markers around every frame,
+ * BITS/SPCH checksums (tag-prefixed) for host-vs-guest bit-exactness */
+static void run_dataset(const int16_t *src, int nsamp, const char *tag)
+{
+	    static codec2_encoder_t enc;
+	    static codec2_decoder_t dec;
+	    char nm[16];
+	    uint32_t h;
+
+	    for (int m = 0; m < 3; m++) {
+	        const int spf = m == 0 ? 160 : 320;
+	        const int nfm = nsamp / spf;
+	        const char *mode = m == 0 ? "3200" : (m == 1 ? "1600" : "1300");
+	        int k = 0;
+	        for (const char *t = tag; *t;) nm[k++] = *t++;
+	        for (const char *d = mode; *d;) nm[k++] = *d++;
+	        nm[k] = 0;
+
+	        codec2_vhf_encoder_init(&enc);
+	        h = 2166136261u;
+	        c_muldi = c_divdi = c_udivdi = c_ashr = c_ashl = c_lshr = 0;
+	        for (int i = 0; i < nfm; i++) {
+	            if (i == 0) bc("E");
+	            marker();
+	            if (m == 0)
+	                codec2_vhf_encode_3200(&enc, all_bits[i], &src[i * spf]);
+	            else if (m == 1)
+	                codec2_vhf_encode_1600(&enc, all_bits[i], &src[i * spf]);
+	            else
+	                codec2_vhf_encode_1300(&enc, all_bits[i], &src[i * spf]);
+	            marker();
+	        }
+	        phase(tag, mode, 1);
+	        for (int i = 0; i < nfm; i++)
+	            h = fnv(all_bits[i], 8, h);
+	        sh_write0("BITS"); sh_write0(nm); sh_write0(" ");
+	        put_hex(h); sh_write0("\n");
+
+	        codec2_vhf_decoder_init(&dec);
+	        c_muldi = c_divdi = c_udivdi = c_ashr = c_ashl = c_lshr = 0;
+	        for (int i = 0; i < nfm; i++) {
+	            if (i == 0) bc("D");
+	            marker();
+	            if (m == 0)
+	                codec2_vhf_decode_3200(&dec, &out_speech[i * spf], all_bits[i]);
+	            else if (m == 1)
+	                codec2_vhf_decode_1600(&dec, &out_speech[i * spf], all_bits[i]);
+	            else
+	                codec2_vhf_decode_1300(&dec, &out_speech[i * spf], all_bits[i]);
+	            marker();
+	        }
+	        phase(tag, mode, 0);
+	        sh_write0("SPCH"); sh_write0(nm); sh_write0(" ");
+	        put_hex(speech_sum(out_speech, (size_t)nfm * spf, 2166136261u));
+	        sh_write0("\n");
+	    }
 }
 
 int main(void)
 {
-	bc("A");
-	static codec2_encoder_t enc;
-	static codec2_decoder_t dec;
-	const int nf3200 = N_SAMPLES / CODEC2_VHF_SAMPLES_PER_FRAME_3200;
-	const int nf = N_SAMPLES / CODEC2_VHF_SAMPLES_PER_FRAME_1600;
-	uint32_t h;
-
-	for (int warm = 0; warm < 2; warm++) {
-		/* warm the state (memsets, first-touch) out of frame stats */
-		codec2_vhf_encoder_init(&enc);
-		codec2_vhf_decoder_init(&dec);
-		for (int i = 0; i < 3; i++) {
-			codec2_vhf_encode_1300(&enc, all_bits[i], &hts1a[i * 320]);
-			codec2_vhf_decode_1300(&dec, out_speech, all_bits[i]);
-		}
-	}
-
-	bc("W"); /* warmup done */
-	/* ---- 3200 ---- */
-	codec2_vhf_encoder_init(&enc);
-	h = 2166136261u;
-	c_muldi = c_divdi = c_udivdi = c_ashr = c_ashl = c_lshr = 0;
-	for (int i = 0; i < nf3200; i++) {
-		if(i==0) bc("E");
-		marker();
-		codec2_vhf_encode_3200(&enc, all_bits[i], &hts1a[i * 160]);
-		marker();
-	}
-	phase("3200", 1);
-	for (int i = 0; i < nf3200; i++)
-		h = fnv(all_bits[i], 8, h);
-	sh_write0("BITS3200 ");
-	put_hex(h);
-	sh_write0("\n");
-
-	codec2_vhf_decoder_init(&dec);
-	c_muldi = c_divdi = c_udivdi = c_ashr = c_ashl = c_lshr = 0;
-	for (int i = 0; i < nf3200; i++) {
-		if(i==0) bc("D");
-		marker();
-		codec2_vhf_decode_3200(&dec, &out_speech[i * 160], all_bits[i]);
-		marker();
-	}
-	phase("3200", 0);
-	h = speech_sum(out_speech, (size_t)nf3200 * 160, 2166136261u);
-	sh_write0("SPCH3200 ");
-	put_hex(h);
-	sh_write0("\n");
-
-	/* ---- 1600 ---- */
-	codec2_vhf_encoder_init(&enc);
-	h = 2166136261u;
-	c_muldi = c_divdi = c_udivdi = c_ashr = c_ashl = c_lshr = 0;
-	for (int i = 0; i < nf; i++) {
-		marker();
-		codec2_vhf_encode_1600(&enc, all_bits[i], &hts1a[i * 320]);
-		marker();
-	}
-	phase("1600", 1);
-	for (int i = 0; i < nf; i++)
-		h = fnv(all_bits[i], 8, h);
-	sh_write0("BITS1600 ");
-	put_hex(h);
-	sh_write0("\n");
-
-	codec2_vhf_decoder_init(&dec);
-	c_muldi = c_divdi = c_udivdi = c_ashr = c_ashl = c_lshr = 0;
-	for (int i = 0; i < nf; i++) {
-		marker();
-		codec2_vhf_decode_1600(&dec, &out_speech[i * 320], all_bits[i]);
-		marker();
-	}
-	phase("1600", 0);
-	h = speech_sum(out_speech, (size_t)nf * 320, 2166136261u);
-	sh_write0("SPCH1600 ");
-	put_hex(h);
-	sh_write0("\n");
-
-	/* ---- 1300 ---- */
-	codec2_vhf_encoder_init(&enc);
-	h = 2166136261u;
-	c_muldi = c_divdi = c_udivdi = c_ashr = c_ashl = c_lshr = 0;
-	for (int i = 0; i < nf; i++) {
-		marker();
-		codec2_vhf_encode_1300(&enc, all_bits[i], &hts1a[i * 320]);
-		marker();
-	}
-	phase("1300", 1);
-	for (int i = 0; i < nf; i++)
-		h = fnv(all_bits[i], 8, h);
-	sh_write0("BITS1300 ");
-	put_hex(h);
-	sh_write0("\n");
-
-	codec2_vhf_decoder_init(&dec);
-	c_muldi = c_divdi = c_udivdi = c_ashr = c_ashl = c_lshr = 0;
-	for (int i = 0; i < nf; i++) {
-		marker();
-		codec2_vhf_decode_1300(&dec, &out_speech[i * 320], all_bits[i]);
-		marker();
-	}
-	phase("1300", 0);
-	h = speech_sum(out_speech, (size_t)nf * 320, 2166136261u);
-	sh_write0("SPCH1300 ");
-	put_hex(h);
-	sh_write0("\n");
-
-	sh_write0("DONE\n");
-	sh_exit(0);
-	return 0;
+	    bc("A");
+	    static codec2_encoder_t enc;
+	    static codec2_decoder_t dec;
+	    for (int warm = 0; warm < 2; warm++) {
+	        /* warm the state (memsets, first-touch) out of frame stats */
+	        codec2_vhf_encoder_init(&enc);
+	        codec2_vhf_decoder_init(&dec);
+	        for (int i = 0; i < 3; i++) {
+	            codec2_vhf_encode_1300(&enc, all_bits[i], &hts1a[i * 320]);
+	            codec2_vhf_decode_1300(&dec, out_speech, all_bits[i]);
+	        }
+	    }
+	    bc("W"); /* warmup done */
+	    run_dataset(hts1a, 24000, "h");
+	    run_dataset(librivox, 112320, "l");
+	    sh_write0("DONE\n");
+	    sh_exit(0);
+	    return 0;
 }

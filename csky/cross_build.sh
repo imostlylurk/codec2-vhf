@@ -18,6 +18,17 @@ with open(sys.argv[1],'w') as f:
     f.write('};\n')
 PY
 
+[ -f $OUT/librivox_data.c ] || python3 - "$OUT/librivox_data.c" <<'PYD'
+import sys, struct
+raw = open('test/librivox.raw','rb').read()[:2*112320]
+n = len(raw)//2
+vals = struct.unpack('<%dh' % n, raw[:n*2])
+with open(sys.argv[1],'w') as f:
+    f.write('#include <stdint.h>\nconst int16_t librivox[%d] = {\n' % n)
+    f.writelines('%d,' % v for v in vals)
+    f.write('};\n')
+PYD
+
 cat > $OUT/freelib.c <<'EOF'
 #include <stddef.h>
 #include <stdint.h>
@@ -96,7 +107,7 @@ EOF
 ${G}as -mcpu=ck803s -mlittle-endian csky/crt0.S -o $OUT/crt0.o
 
 OBJS="$OUT/crt0.o"
-for f in src/*.c $OUT/freelib.c csky/harness.c $OUT/hts1a_data.c; do
+for f in src/*.c $OUT/freelib.c csky/harness.c $OUT/hts1a_data.c $OUT/librivox_data.c; do
     o=$OUT/$(basename "$f" .c).o
     ${G}gcc $F -ffreestanding -fno-stack-protector -Iinc -Ibuild -c "$f" -o "$o"
     OBJS="$OBJS $o"
@@ -107,5 +118,10 @@ ${G}gcc $F -nostdlib -nostartfiles -T csky/memory.ld \
     -Wl,--wrap=__lshrdi3 -Wl,--wrap=__divdi3 -Wl,--wrap=__udivdi3 \
     $OBJS -o $OUT/bench.elf -lgcc
 ${G}size $OUT/bench.elf
-${G}nm $OUT/bench.elf | grep -w "marker _start"
+${G}nm $OUT/bench.elf | grep -w marker
+${G}nm $OUT/bench.elf | grep -w _start
+# host twin for bit-exactness validation of guest checksums
+mkdir -p csky/out-host
+gcc -Os ${HOSTEXTRA:-} -Iinc -Ibuild src/*.c csky/host_sum.c \
+    $OUT/hts1a_data.c $OUT/librivox_data.c -o csky/out-host/host_sum
 echo CROSS_BUILD_OK
