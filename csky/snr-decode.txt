@@ -1,0 +1,18 @@
+hts1a.raw mode 3200:
+  old          SNR   1.59 dB   LSD  4.12 dB   level +0.43 dB
+  direct      SNR   1.88 dB   LSD  3.37 dB   level -0.14 dB
+hts1a.raw mode 1600:
+  old          SNR   1.68 dB   LSD  4.05 dB   level -0.09 dB
+  direct      SNR   1.97 dB   LSD  3.41 dB   level -0.16 dB
+hts1a.raw mode 1300:
+  old          SNR   6.32 dB   LSD  3.98 dB   level -0.01 dB
+  direct      SNR   8.11 dB   LSD  3.33 dB   level -0.05 dB
+librivox.raw mode 3200:
+  old          SNR  13.32 dB   LSD  2.86 dB   level +0.12 dB
+  direct      SNR  15.27 dB   LSD  2.06 dB   level -0.06 dB
+librivox.raw mode 1600:
+  old          SNR  12.31 dB   LSD  2.86 dB   level -0.01 dB
+  direct      SNR  14.21 dB   LSD  2.16 dB   level -0.08 dB
+librivox.raw mode 1300:
+  old          SNR  12.55 dB   LSD  2.90 dB   level -0.01 dB
+  direct      SNR  14.43 dB   LSD  2.19 dB   level -0.07 dB
