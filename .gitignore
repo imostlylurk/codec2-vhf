@@ -3,3 +3,9 @@ build/
 *.a
 build-size/
 build*/
+
+/b-*/
+/eartest*/
+__pycache__/
+csky/out/
+csky/out-host/

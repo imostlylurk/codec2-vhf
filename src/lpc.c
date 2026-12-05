@@ -2,6 +2,7 @@
 #include "lpc.h"
 #include "util.h"
 #include "fx_mul.h"
+#include "direct_synth.h"
 #ifdef C2VHF_DUMP_HOOKS
 #include <stdlib.h>
 #include <stdio.h>
@@ -485,67 +486,11 @@ void aks_to_mag2(codec2_decoder_t *c2,
 
     int am, bm; /* limits of current band */
 
-    /* FFT of A_gamma(z) */
-    int64_t g = LPCPF_GAMMA_Q30;
-    memset(a, 0, FFT_ENC * sizeof(int32_t));
-    a[0] = ak[0];
-    for (int i = 1; i <= LPC_ORD; i++)
-    {
-        a[i] = fx_mpy_shr(ak[i], (int32_t)g, 30);
-        g >>= 1;
-    }
-
-    fft_real_fwd512_sparse(a, Awg, scratch, LPC_ORD + 1);
-
-    /* convert to log2(A2g) in-place: the int32 log2 values compact
-       into the first 128 cpx slots, overwriting the cpx data at lower
-       byte offsets (safe: the write at byte 4*i trails the read at
-       byte 8*i for i > 0) */
-    int32_t *L2A2g_arr = (int32_t *)Awg;
-    for (int i = 0; i < FFT_ENC / 2; i++)
-    {
-        int64_t A2gi = fx_sqrsum64(Awg[i].r, Awg[i].i) + A2_FLOOR_Q48;
-        L2A2g_arr[i] = (int32_t)(fp_log2_q16(A2gi) - (48 << 16));
-    }
-
-    /* FFT of A(z) into [0..256]: overlaps the consumed ag input and
-       scratch[0]; the transform reads its input before writing any
-       output (the sparse form only ever reads the first LPC_ORD+1
-       samples), so the overlap is safe */
-    memset(a, 0, FFT_ENC * sizeof(int32_t));
-    for (int i = 0; i <= LPC_ORD; i++)
-        a[i] = ak[i];
-
-    fft_real_fwd512_sparse(a, Aw, scratch, LPC_ORD + 1);
-
-    /* per-bin post-filtered power spectrum, log domain:
-       log2 Pw = 0.2*log2(A2g) - 1.2*log2(A2)  (A2 read back from Aw)
-       invA2 = exp2(-log2 A2) via fp_exp2_q31, replacing the int64
-       divide (1<<56)/A2i which costs 30-60+ cycles on CSKY */
-    int64_t e_before = 0; /* sum 1/A2, Q8 */
-    int64_t e_after = 0;  /* sum Pw, Q8 */
-
-    for (int i = 0; i < FFT_ENC / 2; i++)
-    {
-        int64_t A2i = fx_sqrsum64(Aw[i].r, Aw[i].i) + A2_FLOOR_Q48;
-        int64_t raw_L2 = fp_log2_q16(A2i);
-        int64_t L2A2 = raw_L2 - (48 << 16);
-        /* 64-bit products: log2 terms span ±20 Q16, and 13107/78643
-           times that overflows int32 (wraps the post-filter at bins
-           where |A_gamma|^2 < 0.18, e.g. strong formants) */
-        /* |L2A2| <= 48<<16 and the weights are <= 2^17, so the difference
-           after >>16 fits int32 (it is clamped to 23<<16 next). */
-        int64_t logPw = fx_mpy2_shr(PWR_A2G_Q16, L2A2g_arr[i], PWR_A2_Q16, (int32_t)L2A2, 16);
-
-        if (logPw > (23 << 16))
-            logPw = 23 << 16; /* keep Pw in int32 Q8 range */
-        Pw[i] = (int32_t)(fp_exp2_q31((int32_t)logPw) >> 23); /* Q8 */
-
-        e_after += Pw[i];
-        /* invA2_Q8 = exp2(-L2A2) >> 23: fp_exp2_q31(-L2A2) gives
-           (1/A2_true) × 2^31, >> 23 gives (1/A2_true) × 2^8 */
-        e_before += fp_exp2_q31((int32_t)(-L2A2)) >> 23;
-    }
+    /* the spectrum of the 11-tap polynomials is evaluated per bin
+     * directly; see src/direct_synth.c */
+    int64_t e_before = 0, e_after = 0;
+    (void)a; (void)scratch; (void)Awg;
+    c2vhf_spectrum(ak, Aw, Pw, &e_before, &e_after);
 
     /* decoded linear energy, Q16 (Q6 truncated quiet-frame energies by
        up to 6%, which the gain below then multiplied through) */

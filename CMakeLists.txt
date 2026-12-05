@@ -11,6 +11,7 @@ add_library(c2vhf STATIC
     src/analysis.c
     src/codec2_vhf.c
     src/delta_lsp_cb.c
+    src/direct_synth.c
     src/fft_fixed.c
     src/fp_math.c
     src/interp.c

@@ -1,6 +1,7 @@
 #include "codec2_internal.h"
 #include "synthesis.h"
 #include "util.h"
+#include "direct_synth.h"
 #include <string.h>
 #ifdef C2VHF_DUMP_HOOKS
 #include <stdlib.h>
@@ -65,18 +66,20 @@ static void sample_phase(
 	}
 }
 
-static void phase_synth_zero_order(
+/* Reference-equivalent phase_synth_zero_order as a phase, not a phasor:
+ * angle(P[m]) = angle(H[m]) + m*ex_phase (voiced) or a random phase
+ * (unvoiced), both still seen through the synthesis filter, exactly as the
+ * normalised product H*Ex delivered it.  Phases are Q32 turns, so this
+ * replaces a sincos, two 64-bit products, an isqrt and two 64-bit divides
+ * per harmonic with one 32/32 divide and a table. */
+static void phase_synth_atan(
 	codec2_decoder_t *c2,
 	model_t *model,
-	uint32_t *ex_phase, /* excitation phase of fundamental */
-	const complex_t *H, /* L synthesis filter freq domain samples, Q24 */
-	complex_t *P        /* out: unit phasors, Q31 */
+	uint32_t *ex_phase,
+	const complex_t *H,      /* read at [m] as phi[m] is written (ascending) */
+	uint32_t *phi            /* out: Q32 turns, in place over H */
 )
 {
-	/*
-	   Update excitation fundamental phase track; the phase wraps
-	   naturally at 2^32 == 2*pi.
-	*/
 	int32_t wo_phase = (int32_t)(((int64_t)model->Wo * PHASE_PER_RAD_Q24) >> 24);
 	*ex_phase += (uint32_t)wo_phase * N_SAMP;
 	uint32_t phi0 = *ex_phase;
@@ -85,72 +88,7 @@ static void phase_synth_zero_order(
 	{
 		uint32_t ph = model->voiced ? phi0 * (uint32_t)m
 					    : (uint32_t)codec2_rand(&c2->next_rn) * PHASE_PER_RAND;
-		int32_t Exr, Exi;
-		fp_sincos_q31(ph, &Exi, &Exr);
-
-		/* A = H*Ex: H is Q24, Ex is Q31 -> A is Q24 */
-		int64_t Ar = ((int64_t)H[m].r * Exr - (int64_t)H[m].i * Exi) >> 31;
-		int64_t Ai = ((int64_t)H[m].i * Exr + (int64_t)H[m].r * Exi) >> 31;
-
-		/* normalise to a unit phasor: P = A/|A| * 2^31 = (A << 31)/|A|
-		   with |A| = isqrt(Ar^2+Ai^2) in Q24; the Q24 result shifted
-		   into Q31 needs << 7 after a Q24-division.  NOTE: the two
-		   shifts total x2^31 -- an extra factor here saturates every
-		   component to +-2^31, giving corner-of-square phasors with
-		   sqrt(2) magnitude and 4-level phase (audible buzz). */
-		uint64_t mag = fp_isqrt64((uint64_t)(Ar * Ar + Ai * Ai));
-		if (mag == 0)
-			mag = 1;
-		int64_t pr = ((Ar * 16777216LL / (int64_t)mag) * 128);
-		int64_t pi_ = ((Ai * 16777216LL / (int64_t)mag) * 128);
-
-		P[m].r = fp_sat32(pr);
-		P[m].i = fp_sat32(pi_);
-	}
-}
-
-static void postfilter(codec2_decoder_t *restrict c2, model_t *restrict model, int32_t *restrict bg_est, complex_t *restrict P)
-{
-	/* determine average energy across spectrum; A is Q4 (speech * 16),
-	   so scale back to speech units before the dB conversion */
-	int64_t e = 1;
-	for (int m = 1; m <= model->L; m++)
-		e += (int64_t)model->A[m] * model->A[m];
-
-	/* e_db = 10*log10(e/(256*L)): log2 domain then to dB Q16; the 256
-	   (2^8) converts the Q4-squared sum back to speech units */
-	int64_t e_db = (int64_t)(fp_log2_q16(e) - (8 << 16) - fp_log2_q16((int64_t)model->L)) * LOG2_TO_DB10_Q16 >> 16;
-
-	/* If beneath threshold, update bg estimate.  The idea
-	   of the threshold is to prevent updating during high level
-	   speech. */
-	if (!model->voiced)
-	{
-		if (e_db < BG_THRESH_DB_Q16)
-			*bg_est = (int32_t)(*bg_est * 9 + e_db) / 10;
-	}
-	else
-	{
-		if (1) return; /* NOISE-DIAG */
-		/* now mess with phases during voiced frames to make any harmonics
-		   less then our background estimate unvoiced. */
-
-		/* thresh = 10^((bg_est + margin)/20) = 2^((bg+margin)*log2(10)/20) */
-		int64_t l2 = ((*bg_est + BG_MARGIN_DB_Q16) * DB20_TO_LOG2_Q16) >> 16;
-		int64_t thresh_q31 = fp_exp2_q31((int32_t)l2); /* Q31 of true value */
-		int32_t thresh_q4 = (int32_t)(thresh_q31 >> 27); /* speech Q4 */
-
-		for (int m = 1; m <= model->L; m++)
-		{
-			if (model->A[m] < thresh_q4)
-			{
-				uint32_t ph = (uint32_t)codec2_rand(&c2->next_rn) * PHASE_PER_RAND;
-				int32_t sr, cr;
-				fp_sincos_q31(ph, &sr, &cr);
-				P[m].i = sr;
-				P[m].r = cr;
-			}
-		}
+		phi[m] = ph + c2vhf_atan2_turns(H[m].i, H[m].r);
 	}
 }
 
@@ -188,13 +126,10 @@ static void synthesise(
 	int32_t *Sn_,			/* time domain synthesised signal, Q8 */
 	const model_t *restrict model, /* ptr to model parameters for this frame */
 	const int16_t *restrict Pn,	/* time domain Parzen window, Q15 */
-	const complex_t *restrict P,	/* harmonic phasors, Q31 */
+	const complex_t *restrict P,	/* harmonic phases, Q32 turns (as uint32) */
 	int shift			/* flag used to handle transition frames */
 )
 {
-	/* Sw_ lives in the decoder scratch: 257 bins out + 256 scratch */
-	cpx_q_t *Sw_ = c2->fft_buffer;
-	cpx_q_t *scratch = c2->fft_buffer + 257;
 	int32_t *sw_ = (int32_t *)(c2->fft_buffer + 513); /* 512 int32 output */
 
 	if (shift)
@@ -204,62 +139,10 @@ static void synthesise(
 		Sn_[N_SAMP - 1] = 0;
 	}
 
-	memset(Sw_, 0, (FFT_DEC / 2 + 1) * sizeof(complex_t));
-
-	/* Now set up frequency domain synthesised speech */
-	int32_t wo_bin_q20 = (int32_t)(((int64_t)model->Wo * FFT_BINS_PER_RAD_Q24) >> 28);
-
-	for (int l = 1; l <= model->L; l++)
-	{
-		int b = (int)(((int64_t)l * wo_bin_q20 + (1 << 19)) >> 20);
-		if (b > ((FFT_DEC / 2) - 1))
-		{
-			b = (FFT_DEC / 2) - 1;
-		}
-		Sw_[b].r = fp_sat32(((int64_t)model->A[l] * P[l].r) >> 31); /* Q4 */
-		Sw_[b].i = fp_sat32(((int64_t)model->A[l] * P[l].i) >> 31);
-	}
-
-	/* Perform inverse DFT: unscaled, output in speech Q4 */
-	fft_real_inv512(Sw_, sw_, scratch);
-#ifdef C2VHF_DUMP_HOOKS
-	{
-		extern int c2vhf_dump_on(void);
-		if (c2vhf_dump_on()) {
-			int32_t msw = 0, mswv = 0, msn = 0;
-			for (int b = 0; b <= 256; b++) {
-				int32_t r = Sw_[b].r < 0 ? -Sw_[b].r : Sw_[b].r;
-				int32_t i = Sw_[b].i < 0 ? -Sw_[b].i : Sw_[b].i;
-				if (r > msw) msw = r;
-				if (i > msw) msw = i;
-			}
-			for (int n = 0; n < FFT_DEC; n++) {
-				int32_t v = sw_[n] < 0 ? -sw_[n] : sw_[n];
-				if (v > mswv) mswv = v;
-			}
-			for (int n = 0; n < N_SAMP; n++) {
-				int32_t v = Sn_[n] < 0 ? -Sn_[n] : Sn_[n];
-				if (v > msn) msn = v;
-			}
-			{
-				int64_t psw = 0, pswv = 0;
-				for (int b = 0; b <= 256; b++)
-					psw += (int64_t)Sw_[b].r * Sw_[b].r + (int64_t)Sw_[b].i * Sw_[b].i;
-				for (int n = 0; n < FFT_DEC; n++)
-					pswv += (int64_t)sw_[n] * sw_[n];
-				fprintf(stderr, "OLA maxSw %d maxsw_ %d maxSn %d pwSw2 %lld pwsw %lld H:",
-				        msw, mswv, msn, (long long)psw, (long long)pswv);
-				for (int l = 1; l <= 6 && l <= model->L; l++) {
-					int b = (int)(((int64_t)l * ((int32_t)(((int64_t)model->Wo * FFT_BINS_PER_RAD_Q24) >> 28)) + (1 << 19)) >> 20);
-					if (b > 255) b = 255;
-					fprintf(stderr, " %d:A%d/S%d", b, model->A[l] >> 4,
-					        (int)(fp_isqrt64((uint64_t)Sw_[b].r * Sw_[b].r + (uint64_t)Sw_[b].i * Sw_[b].i)));
-				}
-				fprintf(stderr, "\n");
-			}
-		}
-	}
-#endif
+	/* P carries Q32-turn phases from phase_synth_atan: the inverse
+	 * transform is one cosine table evaluation per harmonic sample,
+	 * written only into the slots the overlap-add reads. */
+	c2vhf_sines_fromA(sw_, c2->fft_buffer, model, (const uint32_t *)P);
 
 	/* Overlap add to previous samples: sw_(Q4) * Pn(Q15) >> 11 -> Q8.
 	   The product can reach 2^20*32767, so it must be evaluated in
@@ -301,34 +184,10 @@ void synthesise_one_frame(
 	complex_t *HP = &c2->fft_buffer[257];
 
 	sample_phase(model, HP, Aw);
-	phase_synth_zero_order(c2, model, &c2->ex_phase, HP, HP);
-	postfilter(c2, model, &c2->bg_est, HP);
-#ifdef C2VHF_DUMP_HOOKS
-	{
-		extern int c2vhf_dump_on(void);
-		if (c2vhf_dump_on()) {
-			int32_t mh = 0, mp = 0;
-			for (int m = 1; m <= model->L; m++) {
-				int32_t hr = HP[m].r < 0 ? -HP[m].r : HP[m].r;
-				int32_t hi = HP[m].i < 0 ? -HP[m].i : HP[m].i;
-				if (hr > mh) mh = hr;
-				if (hi > mh) mh = hi;
-			}
-			for (int b = 0; b <= 256; b++) {
-				int32_t ar = Aw[b].r < 0 ? -Aw[b].r : Aw[b].r;
-				int32_t ai = Aw[b].i < 0 ? -Aw[b].i : Aw[b].i;
-				if (ar > mp) mp = ar;
-				if (ai > mp) mp = ai;
-			}
-			fprintf(stderr, "SYN L %d v%d Wo %.6g maxAw %d maxP %d",
-			        model->L, model->voiced, model->Wo / 16777216.0, mp, mh);
-			for (int m = 1; m <= 3 && m <= model->L; m++)
-				fprintf(stderr, " P%d:(%d,%d|%lld)", m, HP[m].r, HP[m].i,
-				        (long long)fp_isqrt64((uint64_t)HP[m].r * HP[m].r + (uint64_t)HP[m].i * HP[m].i));
-			fprintf(stderr, "\n");
-		}
-	}
-#endif
+	phase_synth_atan(c2, model, &c2->ex_phase, HP, (uint32_t *)HP);
+	/* postfilter()'s harmonic randomisation is the NOISE-DIAG bypass in
+	 * every branch of this tree and its bg_est feeds nothing else, so the
+	 * call is dropped here rather than ported to phases. */
 	synthesise(c2, c2->Sn_, model, c2->Pn, HP, 1);
 
 	/* ear protection on the overlap-add output (Q8) */
